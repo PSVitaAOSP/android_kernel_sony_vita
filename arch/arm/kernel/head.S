@@ -64,9 +64,10 @@ kernel_sec_end:
 	.long	0
 	.popsection
 
+	/* TEXT_OFFSET in two immediates: one may not encode (Vita: 0xE08000) */
 	.macro	pgtbl, rd, phys
-	add	\rd, \phys, #TEXT_OFFSET
-	sub	\rd, \rd, #PG_DIR_SIZE
+	add	\rd, \phys, #TEXT_OFFSET & ~0xffff
+	add	\rd, \rd, #(TEXT_OFFSET & 0xffff) - PG_DIR_SIZE
 	.endm
 
 /*
@@ -120,7 +121,8 @@ ENTRY(stext)
 
 #ifndef CONFIG_XIP_KERNEL
 	adr_l	r8, _text			@ __pa(_text)
-	sub	r8, r8, #TEXT_OFFSET		@ PHYS_OFFSET
+	sub	r8, r8, #TEXT_OFFSET & ~0xffff
+	sub	r8, r8, #TEXT_OFFSET & 0xffff	@ PHYS_OFFSET
 #else
 	ldr	r8, =PLAT_PHYS_OFFSET		@ always constant in this case
 #endif

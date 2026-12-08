@@ -45,6 +45,7 @@
 
 #include <linux/mmc/ioctl.h>
 #include <linux/mmc/card.h>
+#include <linux/of.h>
 #include <linux/mmc/host.h>
 #include <linux/mmc/mmc.h>
 #include <linux/mmc/sd.h>
@@ -3208,6 +3209,10 @@ static int mmc_blk_probe(struct mmc_card *card)
 	 * Check that the card supports the command class(es) we need.
 	 */
 	if (!(card->csd.cmdclass & CCC_BLOCK_READ))
+		return -ENODEV;
+
+	/* the PlayStation Vita's files on the card are vita_sd_disks', never the whole card */
+	if (of_device_is_compatible(card->dev.of_node, "vita,sd-disks"))
 		return -ENODEV;
 
 	mmc_fixup_device(card, mmc_blk_fixups);

@@ -2805,6 +2805,10 @@ int hci_suspend_dev(struct hci_dev *hdev)
 	    hci_dev_test_flag(hdev, HCI_UNREGISTER))
 		return 0;
 
+	/* The user channel's owner has the controller: no commands of ours */
+	if (hci_dev_test_flag(hdev, HCI_USER_CHANNEL))
+		return 0;
+
 	/* If powering down don't attempt to suspend */
 	if (mgmt_powering_down(hdev))
 		return 0;
@@ -2834,6 +2838,10 @@ int hci_resume_dev(struct hci_dev *hdev)
 	/* Resume should only act on when powered. */
 	if (!hdev_is_powered(hdev) ||
 	    hci_dev_test_flag(hdev, HCI_UNREGISTER))
+		return 0;
+
+	/* The user channel's owner has the controller: no commands of ours */
+	if (hci_dev_test_flag(hdev, HCI_USER_CHANNEL))
 		return 0;
 
 	/* If powering down don't attempt to resume */

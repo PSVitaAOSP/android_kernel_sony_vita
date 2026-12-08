@@ -739,6 +739,15 @@ config ARM_VIRT_EXT
 	  use of this feature.  Refer to Documentation/arch/arm/booting.rst for
 	  details.
 
+config ARM_IDIV_EMULATE
+	bool "Emulate the SDIV and UDIV instructions"
+	depends on CPU_V7
+	help
+	  Cortex-A9 and Cortex-A8 lack ARMv7's integer divide extension, and
+	  SDIV or UDIV in userspace (code built for later cores) raises an
+	  undefined instruction exception. Say Y to divide in the kernel
+	  instead, at the cost of an exception per instruction.
+
 config SWP_EMULATE
 	bool "Emulate SWP/SWPB instructions" if !SMP
 	depends on CPU_V7
@@ -1023,6 +1032,17 @@ config CACHE_L2X0_PMU
 	  of the L220 and PL310 outer cache controllers.
 
 if CACHE_L2X0
+
+config PL310_NONSHAREABLE_UNCACHED
+	bool
+	depends on SMP
+	help
+	  Map Normal non-cacheable memory (write-combined, DMA-coherent,
+	  ioremap_wc) non-shareable. Without the PL310's shared attribute
+	  override (auxiliary control bit 22, which only the secure world
+	  may set on some SoCs), a shareable non-cacheable read is looked up
+	  in the L2 and answered from any line held of it, stale after a
+	  device wrote the memory; a non-shareable one passes the L2.
 
 config PL310_ERRATA_588369
 	bool "PL310 errata: Clean & Invalidate maintenance operations do not invalidate clean lines"

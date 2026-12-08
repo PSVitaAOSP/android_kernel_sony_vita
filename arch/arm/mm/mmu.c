@@ -605,8 +605,10 @@ static void __init build_mem_type_table(void)
 			user_pgprot |= L_PTE_SHARED;
 			kern_pgprot |= L_PTE_SHARED;
 			vecs_pgprot |= L_PTE_SHARED;
-			mem_types[MT_DEVICE_WC].prot_sect |= PMD_SECT_S;
-			mem_types[MT_DEVICE_WC].prot_pte |= L_PTE_SHARED;
+			if (!IS_ENABLED(CONFIG_PL310_NONSHAREABLE_UNCACHED)) {
+				mem_types[MT_DEVICE_WC].prot_sect |= PMD_SECT_S;
+				mem_types[MT_DEVICE_WC].prot_pte |= L_PTE_SHARED;
+			}
 			mem_types[MT_DEVICE_CACHED].prot_sect |= PMD_SECT_S;
 			mem_types[MT_DEVICE_CACHED].prot_pte |= L_PTE_SHARED;
 			mem_types[MT_MEMORY_RWX].prot_sect |= PMD_SECT_S;
@@ -616,8 +618,10 @@ static void __init build_mem_type_table(void)
 			mem_types[MT_MEMORY_RO].prot_sect |= PMD_SECT_S;
 			mem_types[MT_MEMORY_RO].prot_pte |= L_PTE_SHARED;
 			mem_types[MT_MEMORY_DMA_READY].prot_pte |= L_PTE_SHARED;
-			mem_types[MT_MEMORY_RWX_NONCACHED].prot_sect |= PMD_SECT_S;
-			mem_types[MT_MEMORY_RWX_NONCACHED].prot_pte |= L_PTE_SHARED;
+			if (!IS_ENABLED(CONFIG_PL310_NONSHAREABLE_UNCACHED)) {
+				mem_types[MT_MEMORY_RWX_NONCACHED].prot_sect |= PMD_SECT_S;
+				mem_types[MT_MEMORY_RWX_NONCACHED].prot_pte |= L_PTE_SHARED;
+			}
 		}
 	}
 

@@ -305,9 +305,10 @@ static const struct sdio_device_id btmrvl_sdio_ids[] = {
 	/* Marvell SD8787 Bluetooth device */
 	{ SDIO_DEVICE(SDIO_VENDOR_ID_MARVELL, SDIO_DEVICE_ID_MARVELL_8787_BT),
 			.driver_data = (unsigned long)&btmrvl_sdio_sd8787 },
-	/* Marvell SD8787 Bluetooth AMP device */
-	{ SDIO_DEVICE(SDIO_VENDOR_ID_MARVELL, SDIO_DEVICE_ID_MARVELL_8787_BT_AMP),
-			.driver_data = (unsigned long)&btmrvl_sdio_sd8787 },
+	/*
+	 * Not the SD8787's AMP function: without the stack's AMP support it is a second
+	 * primary controller that fails Read Local Features
+	 */
 	/* Marvell SD8797 Bluetooth device */
 	{ SDIO_DEVICE(SDIO_VENDOR_ID_MARVELL, SDIO_DEVICE_ID_MARVELL_8797_BT),
 			.driver_data = (unsigned long)&btmrvl_sdio_sd8797 },
@@ -1188,16 +1189,18 @@ static int btmrvl_sdio_download_fw(struct btmrvl_sdio_card *card)
 	}
 
 	/*
-	 * winner or not, with this test the FW synchronizes when the
-	 * module can continue its initialization
+	 * Release the host before polling for firmware readiness.
+	 * btmrvl_sdio_verify_fw_download() does its own per-iteration
+	 * claim/release, and holding the host across the entire poll
+	 * (up to 100 seconds) blocks SDIO interrupt processing for all
+	 * functions on this bus (WiFi, BT, etc.).
 	 */
+	sdio_release_host(card->func);
+
 	if (btmrvl_sdio_verify_fw_download(card, pollnum)) {
 		BT_ERR("FW failed to be active in time!");
-		ret = -ETIMEDOUT;
-		goto done;
+		return -ETIMEDOUT;
 	}
-
-	sdio_release_host(card->func);
 
 	return 0;
 
@@ -1507,11 +1510,60 @@ done:
 	BT_INFO("== btmrvl firmware dump to /sys/class/devcoredump end");
 }
 
+/*
+ * The firmware download and the rest of the start, after probe: the firmware comes
+ * from user space (the fallback loader), and probes running hold up the root mount.
+ */
+static void btmrvl_sdio_fw_work(struct work_struct *work)
+{
+	struct btmrvl_sdio_card *card = container_of(work, struct btmrvl_sdio_card, fw_work);
+	struct btmrvl_private *priv;
+
+	if (btmrvl_sdio_download_fw(card)) {
+		BT_ERR("Downloading firmware failed!");
+		goto unreg_dev;
+	}
+
+	/* Device tree node parsing and platform specific configuration*/
+	btmrvl_sdio_probe_of(&card->func->dev, card);
+
+	priv = btmrvl_add_card(card);
+	if (!priv) {
+		BT_ERR("Initializing card failed!");
+		goto unreg_dev;
+	}
+
+	card->priv = priv;
+
+	/* Initialize the interface specific function pointers */
+	priv->hw_host_to_card = btmrvl_sdio_host_to_card;
+	priv->hw_wakeup_firmware = btmrvl_sdio_wakeup_fw;
+	priv->hw_process_int_status = btmrvl_sdio_process_int_status;
+
+	/*
+	 * Interrupts only once card->priv and hw_process_int_status are set:
+	 * the handler drops what arrives while card->priv is NULL
+	 */
+	btmrvl_sdio_enable_host_int(card);
+
+	/* frees priv on failure */
+	if (btmrvl_register_hdev(priv)) {
+		BT_ERR("Register hdev failed!");
+		card->priv = NULL;
+		goto disable_host_int;
+	}
+	return;
+
+disable_host_int:
+	btmrvl_sdio_disable_host_int(card);
+unreg_dev:
+	card->fw_failed = true;
+	btmrvl_sdio_unregister_dev(card);
+}
+
 static int btmrvl_sdio_probe(struct sdio_func *func,
 					const struct sdio_device_id *id)
 {
-	int ret = 0;
-	struct btmrvl_private *priv = NULL;
 	struct btmrvl_sdio_card *card = NULL;
 
 	BT_INFO("vendor=0x%x, device=0x%x, class=%d, fn=%d",
@@ -1522,6 +1574,7 @@ static int btmrvl_sdio_probe(struct sdio_func *func,
 		return -ENOMEM;
 
 	card->func = func;
+	INIT_WORK(&card->fw_work, btmrvl_sdio_fw_work);
 
 	if (id->driver_data) {
 		struct btmrvl_sdio_device *data = (void *) id->driver_data;
@@ -1541,44 +1594,8 @@ static int btmrvl_sdio_probe(struct sdio_func *func,
 	/* Disable the interrupts on the card */
 	btmrvl_sdio_disable_host_int(card);
 
-	if (btmrvl_sdio_download_fw(card)) {
-		BT_ERR("Downloading firmware failed!");
-		ret = -ENODEV;
-		goto unreg_dev;
-	}
-
-	btmrvl_sdio_enable_host_int(card);
-
-	/* Device tree node parsing and platform specific configuration*/
-	btmrvl_sdio_probe_of(&func->dev, card);
-
-	priv = btmrvl_add_card(card);
-	if (!priv) {
-		BT_ERR("Initializing card failed!");
-		ret = -ENODEV;
-		goto disable_host_int;
-	}
-
-	card->priv = priv;
-
-	/* Initialize the interface specific function pointers */
-	priv->hw_host_to_card = btmrvl_sdio_host_to_card;
-	priv->hw_wakeup_firmware = btmrvl_sdio_wakeup_fw;
-	priv->hw_process_int_status = btmrvl_sdio_process_int_status;
-
-	if (btmrvl_register_hdev(priv)) {
-		BT_ERR("Register hdev failed!");
-		ret = -ENODEV;
-		goto disable_host_int;
-	}
-
+	queue_work(system_freezable_wq, &card->fw_work);
 	return 0;
-
-disable_host_int:
-	btmrvl_sdio_disable_host_int(card);
-unreg_dev:
-	btmrvl_sdio_unregister_dev(card);
-	return ret;
 }
 
 static void btmrvl_sdio_remove(struct sdio_func *func)
@@ -1588,6 +1605,14 @@ static void btmrvl_sdio_remove(struct sdio_func *func)
 	if (func) {
 		card = sdio_get_drvdata(func);
 		if (card) {
+			cancel_work_sync(&card->fw_work);
+			/* never started, or its start failed and undid itself */
+			if (!card->priv) {
+				if (!card->fw_failed)
+					btmrvl_sdio_unregister_dev(card);
+				return;
+			}
+
 			/* Send SHUTDOWN command & disable interrupt
 			 * if user removes the module.
 			 */

@@ -767,6 +767,14 @@ static void vb2_dc_detach_dmabuf(void *mem_priv)
 	kfree(buf);
 }
 
+/*
+ * An import is used by its DMA address and a vmap only, never its pages: device memory without
+ * struct pages (psp2sgx's CDRAM, the Vita's gralloc buffers) imports as well.
+ */
+static const struct dma_buf_attach_ops vb2_dc_attach_ops = {
+	.allow_peer2peer = true,
+};
+
 static void *vb2_dc_attach_dmabuf(struct vb2_buffer *vb, struct device *dev,
 				  struct dma_buf *dbuf, unsigned long size)
 {
@@ -787,7 +795,7 @@ static void *vb2_dc_attach_dmabuf(struct vb2_buffer *vb, struct device *dev,
 	buf->vb = vb;
 
 	/* create attachment for the dmabuf with the user device */
-	dba = dma_buf_attach(dbuf, buf->dev);
+	dba = dma_buf_dynamic_attach(dbuf, buf->dev, &vb2_dc_attach_ops, NULL);
 	if (IS_ERR(dba)) {
 		pr_err("failed to attach dmabuf\n");
 		kfree(buf);

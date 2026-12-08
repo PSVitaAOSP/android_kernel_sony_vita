@@ -139,12 +139,29 @@ int adv7511_hdmi_audio_prepare(struct drm_bridge *bridge,
 
 	invert_clock = fmt->bit_clk_inv;
 
-	regmap_update_bits(adv7511->regmap, ADV7511_REG_AUDIO_SOURCE, 0x70,
-			   audio_source << 4);
-	regmap_update_bits(adv7511->regmap, ADV7511_REG_AUDIO_CONFIG, BIT(6),
-			   invert_clock << 6);
-	regmap_update_bits(adv7511->regmap, ADV7511_REG_I2S_CONFIG, 0x03,
-			   i2s_format);
+	if (audio_source == ADV7511_AUDIO_SOURCE_SPDIF && adv7511->info->type == ADV7533)
+		/*
+		 * SceHdmi's value (its mode set writes 0x41, its S/PDIF set-up 0x10 under
+		 * mask 0x1F): MCLK ratio 128 fs, bit 6 set
+		 */
+		regmap_update_bits(adv7511->regmap, ADV7511_REG_AUDIO_SOURCE, 0x7f, 0x50);
+	else
+		regmap_update_bits(adv7511->regmap, ADV7511_REG_AUDIO_SOURCE, 0x70,
+				   audio_source << 4);
+	if (audio_source == ADV7511_AUDIO_SOURCE_SPDIF) {
+		/*
+		 * SceHdmi's S/PDIF set-up under its masks: the receiver on with bit 6 set,
+		 * I2S0 off, 24-bit I2S width. The source is known from here on.
+		 */
+		regmap_update_bits(adv7511->regmap, ADV7511_REG_AUDIO_CONFIG, 0xc0, 0xc0);
+		regmap_update_bits(adv7511->regmap, ADV7511_REG_I2S_CONFIG, 0xc7, 0x80);
+		regmap_update_bits(adv7511->regmap, ADV7511_REG_I2S_CONFIG + 1, 0x1f, 0x18);
+	} else {
+		regmap_update_bits(adv7511->regmap, ADV7511_REG_AUDIO_CONFIG, BIT(6),
+				   invert_clock << 6);
+		regmap_update_bits(adv7511->regmap, ADV7511_REG_I2S_CONFIG, 0x03,
+				   i2s_format);
+	}
 
 	adv7511->audio_source = audio_source;
 
@@ -184,11 +201,6 @@ int adv7511_hdmi_audio_startup(struct drm_bridge *bridge,
 	/* AV mute disable */
 	regmap_update_bits(adv7511->regmap, ADV7511_REG_GC(0),
 				BIT(7) | BIT(6), BIT(7));
-
-	/* enable SPDIF receiver */
-	if (adv7511->audio_source == ADV7511_AUDIO_SOURCE_SPDIF)
-		regmap_update_bits(adv7511->regmap, ADV7511_REG_AUDIO_CONFIG,
-				   BIT(7), BIT(7));
 
 	return 0;
 }

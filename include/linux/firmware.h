@@ -87,6 +87,8 @@ struct device;
  */
 #ifdef CONFIG_FW_LOADER
 bool firmware_request_builtin(struct firmware *fw, const char *name);
+/* An image the boot loader handed over, served as built in; at init, before any request */
+int firmware_add_builtin(const char *name, const void *data, size_t size);
 #else
 static inline bool firmware_request_builtin(struct firmware *fw,
 					    const char *name)

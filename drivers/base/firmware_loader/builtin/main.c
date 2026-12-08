@@ -2,6 +2,7 @@
 /* Builtin firmware support */
 
 #include <linux/firmware.h>
+#include <linux/init.h>
 #include "../firmware.h"
 
 /* Only if FW_LOADER=y */
@@ -15,6 +16,35 @@ struct builtin_fw {
 
 extern struct builtin_fw __start_builtin_fw[];
 extern struct builtin_fw __end_builtin_fw[];
+
+/* Images a platform's boot loader handed over (firmware_add_builtin) */
+#define ADDED_FW_MAX 8
+static struct builtin_fw added_fw[ADDED_FW_MAX];
+static unsigned int added_fw_count;
+
+int __init firmware_add_builtin(const char *name, const void *data, size_t size)
+{
+	if (added_fw_count == ADDED_FW_MAX || !size)
+		return -EINVAL;
+	added_fw[added_fw_count++] = (struct builtin_fw){
+		.name = (char *)name, .data = (void *)data, .size = size,
+	};
+	return 0;
+}
+
+static const struct builtin_fw *builtin_find(const char *name)
+{
+	struct builtin_fw *b_fw;
+	unsigned int i;
+
+	for (b_fw = __start_builtin_fw; b_fw != __end_builtin_fw; b_fw++)
+		if (strcmp(name, b_fw->name) == 0)
+			return b_fw;
+	for (i = 0; i < added_fw_count; i++)
+		if (strcmp(name, added_fw[i].name) == 0)
+			return &added_fw[i];
+	return NULL;
+}
 
 static bool fw_copy_to_prealloc_buf(struct firmware *fw,
 				    void *buf, size_t size)
@@ -46,22 +76,17 @@ static bool fw_copy_to_prealloc_buf(struct firmware *fw,
  **/
 bool firmware_request_builtin(struct firmware *fw, const char *name)
 {
-	struct builtin_fw *b_fw;
+	const struct builtin_fw *b_fw;
 
 	if (!fw)
 		return false;
 
-	for (b_fw = __start_builtin_fw; b_fw != __end_builtin_fw; b_fw++) {
-		if (strcmp(name, b_fw->name) == 0) {
-			if (b_fw->size == 0)
-				return false;
-			fw->size = b_fw->size;
-			fw->data = b_fw->data;
-			return true;
-		}
-	}
-
-	return false;
+	b_fw = builtin_find(name);
+	if (!b_fw || b_fw->size == 0)
+		return false;
+	fw->size = b_fw->size;
+	fw->data = b_fw->data;
+	return true;
 }
 EXPORT_SYMBOL_NS_GPL(firmware_request_builtin, "TEST_FIRMWARE");
 
@@ -97,9 +122,13 @@ bool firmware_request_builtin_buf(struct firmware *fw, const char *name,
 bool firmware_is_builtin(const struct firmware *fw)
 {
 	struct builtin_fw *b_fw;
+	unsigned int i;
 
 	for (b_fw = __start_builtin_fw; b_fw != __end_builtin_fw; b_fw++)
 		if (fw->data == b_fw->data)
+			return true;
+	for (i = 0; i < added_fw_count; i++)
+		if (fw->data == added_fw[i].data)
 			return true;
 
 	return false;

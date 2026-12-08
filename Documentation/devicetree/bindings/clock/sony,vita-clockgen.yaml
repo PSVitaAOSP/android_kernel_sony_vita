@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/clock/sony,vita-clockgen.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: PlayStation Vita clock generator
+
+maintainers:
+  - Willi Ye <williye97@gmail.com>
+
+description: |
+  The I2C clock generator of the PlayStation Vita, fed by a 27 MHz crystal.
+  Register 1 gates its outputs; the one provided is the cameras' 22.5792 MHz
+  clock (ID 0, include/dt-bindings/clock/sony,vita-clockgen.h).
+
+properties:
+  compatible:
+    const: sony,vita-clockgen
+
+  reg:
+    maxItems: 1
+
+  '#clock-cells':
+    const: 1
+
+required:
+  - compatible
+  - reg
+  - '#clock-cells'
+
+additionalProperties: false
+
+examples:
+  - |
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        clock-controller@69 {
+            compatible = "sony,vita-clockgen";
+            reg = <0x69>;
+            #clock-cells = <1>;
+        };
+    };

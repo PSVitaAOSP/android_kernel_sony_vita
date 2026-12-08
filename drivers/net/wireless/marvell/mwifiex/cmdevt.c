@@ -1530,6 +1530,17 @@ int mwifiex_ret_get_hw_spec(struct mwifiex_private *priv,
 
 	adapter->fw_release_number = le32_to_cpu(hw_spec->fw_release_number);
 	adapter->fw_api_ver = (adapter->fw_release_number >> 16) & 0xff;
+	/*
+	 * The extended scan needs feature pack 68 or later (the version's second
+	 * number): linux-firmware's 8787 image, 14.68.35.p66, has it; the 8787
+	 * firmware of the PlayStation Vita OS, 14.65.9.p223, refuses the command
+	 * as unsupported (result 2) and takes the plain scan.
+	 */
+	if (adapter->ext_scan && ((adapter->fw_release_number >> 8) & 0xff) < 68) {
+		mwifiex_dbg(adapter, MSG, "firmware %#x: no extended scan\n",
+			    adapter->fw_release_number);
+		adapter->ext_scan = false;
+	}
 	adapter->number_of_antenna =
 			le16_to_cpu(hw_spec->number_of_antenna) & 0xf;
 

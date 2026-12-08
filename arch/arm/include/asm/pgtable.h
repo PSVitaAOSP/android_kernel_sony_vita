@@ -102,11 +102,18 @@ extern pgprot_t		pgprot_kernel;
 #define __pgprot_modify(prot,mask,bits)		\
 	__pgprot((pgprot_val(prot) & ~(mask)) | (bits))
 
+/* What Normal non-cacheable mappings leave out: CONFIG_PL310_NONSHAREABLE_UNCACHED */
+#ifdef CONFIG_PL310_NONSHAREABLE_UNCACHED
+#define L_PTE_NC_CLEAR		L_PTE_SHARED
+#else
+#define L_PTE_NC_CLEAR		0
+#endif
+
 #define pgprot_noncached(prot) \
 	__pgprot_modify(prot, L_PTE_MT_MASK, L_PTE_MT_UNCACHED)
 
 #define pgprot_writecombine(prot) \
-	__pgprot_modify(prot, L_PTE_MT_MASK, L_PTE_MT_BUFFERABLE)
+	__pgprot_modify(prot, L_PTE_MT_MASK | L_PTE_NC_CLEAR, L_PTE_MT_BUFFERABLE)
 
 #define pgprot_stronglyordered(prot) \
 	__pgprot_modify(prot, L_PTE_MT_MASK, L_PTE_MT_UNCACHED)
@@ -116,7 +123,7 @@ extern pgprot_t		pgprot_kernel;
 
 #ifdef CONFIG_ARM_DMA_MEM_BUFFERABLE
 #define pgprot_dmacoherent(prot) \
-	__pgprot_modify(prot, L_PTE_MT_MASK, L_PTE_MT_BUFFERABLE | L_PTE_XN)
+	__pgprot_modify(prot, L_PTE_MT_MASK | L_PTE_NC_CLEAR, L_PTE_MT_BUFFERABLE | L_PTE_XN)
 #define __HAVE_PHYS_MEM_ACCESS_PROT
 struct file;
 extern pgprot_t phys_mem_access_prot(struct file *file, unsigned long pfn,

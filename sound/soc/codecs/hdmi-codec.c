@@ -993,6 +993,14 @@ static int hdmi_codec_set_jack(struct snd_soc_component *component,
 	return -ENOTSUPP;
 }
 
+/* lets a card that lists the codec among its aux devices give it a jack */
+static int hdmi_codec_get_jack_type(struct snd_soc_component *component)
+{
+	struct hdmi_codec_priv *hcp = snd_soc_component_get_drvdata(component);
+
+	return hcp->hcd.ops->hook_plugged_cb ? SND_JACK_AVOUT : 0;
+}
+
 static int hdmi_dai_spdif_probe(struct snd_soc_dai *dai)
 {
 	struct hdmi_codec_daifmt *cf;
@@ -1120,6 +1128,7 @@ static const struct snd_soc_component_driver hdmi_driver = {
 	.use_pmdown_time	= 1,
 	.endianness		= 1,
 	.set_jack		= hdmi_codec_set_jack,
+	.get_jack_type		= hdmi_codec_get_jack_type,
 };
 
 static int hdmi_codec_probe(struct platform_device *pdev)

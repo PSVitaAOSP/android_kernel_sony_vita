@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Device Tree Source for the PlayStation Vita 1000 (PCH-1000, OLED)
+ */
+
+/dts-v1/;
+
+#include "vita.dtsi"
+
+/ {
+	model = "Sony PlayStation Vita (PCH-1000)";
+	compatible = "sony,pch-1000", "sony,vita", "vita,vita";
+
+	/*
+	 * 512 MiB LPDDR2 at 0x40000000 [WIKI Physical_Memory].
+	 * The first 2 MiB (0x40000000-0x401FFFFF) are the secure world's.
+	 */
+	memory@40200000 {
+		device_type = "memory";
+		reg = <0x40200000 0x1fe00000>;
+	};
+
+	chosen {
+		bootargs = "earlyprintk keep_bootcon console=tty0";
+	};
+};
+
+&reserved_memory {
+	/*
+	 * All of CDRAM for the GPU driver's allocator, the display's dumb
+	 * buffers included; the boot loader's 960x544x4 framebuffer at its
+	 * start (vita-display adopts it) is held until the display scans out
+	 * something else (sony,boot-framebuffer).
+	 */
+	cdram_gpu: gpu-memory@20000000 {
+		reg = <0x20000000 0x8000000>;
+		no-map;
+	};
+};
+
+&gpu {
+	sony,boot-framebuffer = <0x20000000 0x200000>;
+};
+
+/*
+ * The OLED head: vita-display adopts the head the boot loader started
+ * (vita.display=handover, the default) or brings it up itself
+ * (vita.display=native).
+ */
+&display {
+	status = "okay";
+	sony,panel = "oled";
+};
+
+/*
+ * udcd reads this model's VBUS from GPIO0 port 5 (low while a cable supplies
+ * it) as well as Pervasive2, and drives GPIO0 port 24 while the controller
+ * runs (hardware info 0x40xxxx, udcd.skprx 0x810082a0, 0x81006554). The
+ * PCH-1000 switch is not verified on hardware.
+ */
+&udc2 {
+	vbus-gpios = <&gpio0 5 GPIO_ACTIVE_LOW>;
+	switch-gpios = <&gpio0 24 GPIO_ACTIVE_HIGH>;
+};
+
+&motion {
+	status = "okay";
+};
+
+/* WM1803E: Wolfson's WM8962 with Sony's customer ID (R1 bits 15:12) [codec.skprx] */
+&i2c0 {
+	codec: audio-codec@1a {
+		compatible = "wlf,wm8962";
+		reg = <0x1a>;
+		#sound-dai-cells = <0>;
+		/* SceCodec's detection: MICDET_THR 5, MICDET_ENA, MICBIAS_LVL (the driver reads mic-cfg) */
+		mic-cfg = <0x5201>;
+	};
+};
+
+/* I2S7 drives the bus; the codec's MCLK is 24.576 MHz (SYSCLK 512 fs under the Vita OS) */
+/ {
+	sound {
+		compatible = "simple-audio-card";
+		simple-audio-card,name = "vita";
+		simple-audio-card,format = "i2s";
+		simple-audio-card,bitclock-master = <&sound_cpu>;
+		simple-audio-card,frame-master = <&sound_cpu>;
+		simple-audio-card,widgets = "Speaker", "Speakers", "Headphone", "Headphones",
+					    "Microphone", "Built-in Mic", "Microphone", "Headset Mic";
+		/*
+		 * The built-in microphone on IN1L, unbiased (SceAudioIn's recording); a headset's on
+		 * IN1R (SceCodec's mode 1), biased while the jack's detection finds it
+		 */
+		simple-audio-card,routing = "Speakers", "SPKOUTL", "Speakers", "SPKOUTR",
+					    "Headphones", "HPOUTL", "Headphones", "HPOUTR",
+					    "IN1L", "Built-in Mic", "IN1R", "Headset Mic";
+
+		sound_cpu: simple-audio-card,cpu {
+			sound-dai = <&audio 0>;
+		};
+
+		simple-audio-card,codec {
+			sound-dai = <&codec>;
+			system-clock-frequency = <24576000>;
+		};
+	};
+};

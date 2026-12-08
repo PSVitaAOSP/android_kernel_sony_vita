@@ -156,9 +156,17 @@ static void drm_crtc_crc_fini(struct drm_crtc *crtc)
 
 static const struct dma_fence_ops drm_crtc_fence_ops;
 
+/*
+ * Reached through drm_crtc_fence_ops only. Signalling sets a fence's ops to NULL when they have
+ * no release and no wait (dma_fence_signal_timestamp_locked), as these have none, and that can
+ * happen between dma_fence_driver_name()'s check and this re-read: NULL is allowed, other ops
+ * are not.
+ */
 static struct drm_crtc *fence_to_crtc(struct dma_fence *fence)
 {
-	BUG_ON(rcu_access_pointer(fence->ops) != &drm_crtc_fence_ops);
+	const struct dma_fence_ops *ops = rcu_access_pointer(fence->ops);
+
+	BUG_ON(ops && ops != &drm_crtc_fence_ops);
 	return container_of(fence->extern_lock, struct drm_crtc, fence_lock);
 }
 

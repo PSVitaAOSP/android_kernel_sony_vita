@@ -108,6 +108,8 @@ tune-$(CONFIG_CPU_XSC3)		:=-mtune=xscale
 tune-$(CONFIG_CPU_FEROCEON)	:=-mtune=xscale
 tune-$(CONFIG_CPU_V6)		:=-mtune=arm1136j-s
 tune-$(CONFIG_CPU_V6K)		:=-mtune=arm1136j-s
+# The Vita's CXD5315GG is 4x Cortex-A9 r2p10: schedule for it.
+tune-$(CONFIG_ARCH_VITA)	:=-mtune=cortex-a9
 
 ifeq ($(CONFIG_AEABI),y)
 CFLAGS_ABI	:=-mabi=aapcs-linux -mfpu=vfp
@@ -169,6 +171,10 @@ endif
 textofs-$(CONFIG_ARCH_QCOM_RESERVE_SMEM) := 0x00208000
 textofs-$(CONFIG_ARCH_MESON) := 0x00208000
 textofs-$(CONFIG_ARCH_AXXIA) := 0x00308000
+# Vita: RAM from 0x40200000 (PHYS_OFFSET); the kernel at 0x41008000, above the boot loader
+# (0x40300000) and the 8 MiB window Venezia's firmware and the VIP's code need at 0x40800000;
+# the RAM below the kernel is Linux's
+textofs-$(CONFIG_ARCH_VITA) := 0x00E08000
 
 # Machine directory name.  This list is sorted alphanumerically
 # by CONFIG_* macro name.
@@ -222,6 +228,7 @@ machine-$(CONFIG_ARCH_STM32)		+= stm32
 machine-$(CONFIG_ARCH_SUNXI)		+= sunxi
 machine-$(CONFIG_ARCH_TEGRA)		+= tegra
 machine-$(CONFIG_ARCH_U8500)		+= ux500
+machine-$(CONFIG_ARCH_VITA)		+= vita
 machine-$(CONFIG_ARCH_VT8500)		+= vt8500
 machine-$(CONFIG_ARCH_ZTE)		+= zte
 machine-$(CONFIG_ARCH_ZYNQ)		+= zynq

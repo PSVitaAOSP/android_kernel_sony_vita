@@ -93,7 +93,8 @@ properties:
     enum: [ 2, 3, 4 ]
 
   "#sound-dai-cells":
-    const: 0
+    description: with 1, the cell picks hdmi-codec's DAI (0 I2S, 1 S/PDIF)
+    enum: [ 0, 1 ]
 
   ports:
     description:

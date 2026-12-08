@@ -78,6 +78,8 @@ struct btmrvl_sdio_card_reg {
 
 struct btmrvl_sdio_card {
 	struct sdio_func *func;
+	struct work_struct fw_work;
+	bool fw_failed;
 	u32 ioport;
 	const char *helper;
 	const char *firmware;

@@ -130,6 +130,17 @@ source "drivers/iio/imu/smi330/Kconfig"
 source "drivers/iio/imu/st_lsm6dsx/Kconfig"
 source "drivers/iio/imu/st_lsm9ds0/Kconfig"
 
+config VITA_MOTION
+	tristate "PlayStation Vita motion sensors (Barkley)"
+	depends on ARCH_VITA || COMPILE_TEST
+	depends on MFD_VITA_SYSCON && SPI
+	select IIO_BUFFER
+	select IIO_KFIFO_BUF
+	help
+	  The accelerometer and gyroscope of the PlayStation Vita DevKit and
+	  PCH-1000, sampled by the Barkley microcontroller on SceSpi1. Raw
+	  counts and the factory calibration go to user space.
+
 endmenu
 
 config IIO_ADIS_LIB

@@ -61,6 +61,7 @@
 &udc2 {
 	vbus-gpios = <&gpio0 5 GPIO_ACTIVE_LOW>;
 	switch-gpios = <&gpio0 24 GPIO_ACTIVE_HIGH>;
+	enable-gpios = <&gpio1 3 GPIO_ACTIVE_HIGH>;
 };
 
 &motion {

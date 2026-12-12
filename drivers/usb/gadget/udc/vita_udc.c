@@ -221,8 +221,9 @@ struct vita_udc {
 	void __iomem *perv2;
 	unsigned int bus;
 
-	struct gpio_desc *vbus_gpio;	/* PCH-1000: GPIO0 port 5 */
+	struct gpio_desc *vbus_gpio;	/* PCH-1000/2000: GPIO0 port 5 */
 	struct gpio_desc *switch_gpio;	/* PCH-1000: GPIO0 port 24 */
+	struct gpio_desc *enable_gpio;	/* PCH-1000/2000: GPIO1 port 3 */
 
 	struct vita_udc_ep ep[VITA_UDC_EPS];
 	struct vita_udc_desc *descs;
@@ -467,14 +468,16 @@ static int vita_udc_start_controller(struct vita_udc *udc)
 	udc_write(udc, BR_INT_CTRL, 1);
 	udc_write(udc, BR_INT_SELECT, 0x00380000);
 	udc_int_ack(udc, INT_SOF);
-	if (udc->switch_gpio)
-		gpiod_set_value(udc->switch_gpio, 1);
+	if (udc->enable_gpio)
+		gpiod_set_value(udc->enable_gpio, 1);
 	udc->address = 0;
 	udc->ep0_state = EP0_IDLE;
 	udc->suspended = false;
 	udc->running = true;
 	udc_write(udc, UD2EPMSZ(0), 64);
 	udc_cmd(udc, 0, CMD_USB_READY);
+	if (udc->switch_gpio)
+		gpiod_set_value(udc->switch_gpio, 1);
 	spin_unlock_irqrestore(&udc->lock, flags);
 	return 0;
 }
@@ -493,6 +496,8 @@ static void vita_udc_stop_controller(struct vita_udc *udc)
 	udc->gadget.speed = USB_SPEED_UNKNOWN;
 	if (udc->switch_gpio)
 		gpiod_set_value(udc->switch_gpio, 0);
+	if (udc->enable_gpio)
+		gpiod_set_value(udc->enable_gpio, 0);
 	spin_unlock_irqrestore(&udc->lock, flags);
 
 	vita_udc_quiesce(udc);
@@ -1698,6 +1703,9 @@ static int vita_udc_probe(struct platform_device *pdev)
 	udc->switch_gpio = devm_gpiod_get_optional(dev, "switch", GPIOD_OUT_LOW);
 	if (IS_ERR(udc->switch_gpio))
 		return PTR_ERR(udc->switch_gpio);
+	udc->enable_gpio = devm_gpiod_get_optional(dev, "enable", GPIOD_OUT_LOW);
+	if (IS_ERR(udc->enable_gpio))
+		return PTR_ERR(udc->enable_gpio);
 
 	irq = platform_get_irq_byname(pdev, "udc");
 	dma_irq = platform_get_irq_byname(pdev, "dma");
@@ -1728,6 +1736,7 @@ static int vita_udc_probe(struct platform_device *pdev)
 	ret = vita_udc_select_device_mode(udc);
 	if (ret)
 		goto err_req;
+	udc->vbus = vita_udc_vbus_present(udc);
 	vita_udc_quiesce(udc);
 
 	ret = devm_request_irq(dev, irq, vita_udc_irq, 0, "vita-udc", udc);
@@ -1742,19 +1751,6 @@ static int vita_udc_probe(struct platform_device *pdev)
 					"vita-udc-vbus", udc);
 	if (ret)
 		goto err_req;
-	if (udc->vbus_gpio) {
-		int gpio_irq = gpiod_to_irq(udc->vbus_gpio);
-
-		if (gpio_irq >= 0)
-			ret = devm_request_threaded_irq(dev, gpio_irq, NULL,
-							vita_udc_vbus_thread,
-							IRQF_ONESHOT |
-							IRQF_TRIGGER_RISING |
-							IRQF_TRIGGER_FALLING,
-							"vita-udc-vbus-gpio", udc);
-		if (gpio_irq < 0 || ret)
-			dev_warn(dev, "no VBUS GPIO interrupt\n");
-	}
 
 	platform_set_drvdata(pdev, udc);
 	ret = usb_add_gadget_udc(dev, &udc->gadget);
@@ -1762,7 +1758,6 @@ static int vita_udc_probe(struct platform_device *pdev)
 		goto err_req;
 
 	/* The core assumes VBUS; vita_udc_start tells a bound driver otherwise. */
-	udc->vbus = vita_udc_vbus_present(udc);
 	dev_info(dev, "bus %u, VBUS %s\n", udc->bus, udc->vbus ? "on" : "off");
 	return 0;
 
@@ -1814,8 +1809,8 @@ static int vita_udc_resume(struct device *dev)
 	ret = vita_udc_select_device_mode(udc);
 	if (ret)
 		return ret;
-	vita_udc_quiesce(udc);
 	udc->vbus = vita_udc_vbus_present(udc);
+	vita_udc_quiesce(udc);
 	if (udc->pullup && udc->vbus)
 		return vita_udc_start_controller(udc);
 	return 0;

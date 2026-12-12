@@ -40,6 +40,7 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 
@@ -205,7 +206,7 @@ static blk_status_t vita_sd_do_request(struct vita_sd_disk *sdd, struct request 
 	u32 remaining = blk_rq_sectors(rq), done = 0;
 	blk_status_t status = BLK_STS_OK;
 
-	mmc_claim_host(sdd->sd->card->host);
+	mmc_get_card(sdd->sd->card, NULL);
 	while (remaining) {
 		u32 run, card_sector = vita_sd_map(sdd, sector, &run);
 		u32 count = min3(run, remaining, sdd->sd->max_sectors);
@@ -233,7 +234,7 @@ static blk_status_t vita_sd_do_request(struct vita_sd_disk *sdd, struct request 
 		remaining -= count;
 		done += count * SD_SECTOR;
 	}
-	mmc_release_host(sdd->sd->card->host);
+	mmc_put_card(sdd->sd->card, NULL);
 	return status;
 }
 
@@ -419,9 +420,13 @@ static int vita_sd_probe(struct mmc_card *card)
 	dev_set_drvdata(&card->dev, sd);
 
 	ret = vita_sd_add_disks(sd);
-	if (ret)
+	if (ret) {
 		put_device(&disks->dev);
-	return ret;
+		return ret;
+	}
+	pm_runtime_set_active(&card->dev);
+	pm_runtime_enable(&card->dev);
+	return 0;
 }
 
 static void vita_sd_remove(struct mmc_card *card)
@@ -429,6 +434,7 @@ static void vita_sd_remove(struct mmc_card *card)
 	struct vita_sd *sd = dev_get_drvdata(&card->dev);
 	unsigned int i;
 
+	pm_runtime_disable(&card->dev);
 	for (i = 0; i < sd->nr_disks; i++)
 		vita_sd_del_disk(&sd->disks[i]);
 	put_device(sd->parent);

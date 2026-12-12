@@ -30,23 +30,28 @@
  * segments run out), with the host claimed.
  */
 
+#include <linux/backing-dev.h>
 #include <linux/blk-mq.h>
 #include <linux/blkdev.h>
+#include <linux/completion.h>
 #include <linux/highmem.h>
 #include <linux/mmc/card.h>
 #include <linux/mmc/core.h>
 #include <linux/mmc/host.h>
 #include <linux/mmc/mmc.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
+#include <linux/workqueue.h>
 
 #include "bus.h"
 #include "card.h"
 #include "core.h"
+#include "host.h"
 #include "mmc_ops.h"
 
 #define SD_SECTOR		512
@@ -54,10 +59,25 @@
 #define SD_MAX_SEGS		128
 #define SD_WRITE_TIMEOUT_MS	10000
 #define VITA_SD_MINORS		16
+#define VITA_SD_READAHEAD_KB	512
 
 struct vita_sd_extent {
 	u32 start;
 	u32 count;
+};
+
+struct vita_sd;
+struct vita_sd_disk;
+
+struct vita_sd_req {
+	struct vita_sd *sd;
+	struct vita_sd_disk *sdd;
+	struct request *rq;
+	struct mmc_request mrq;
+	struct mmc_command cmd;
+	struct mmc_command stop;
+	struct mmc_data data;
+	struct scatterlist sg[SD_MAX_SEGS];
 };
 
 struct vita_sd_disk {
@@ -76,6 +96,11 @@ struct vita_sd {
 	unsigned int nr_disks;
 	unsigned int max_sectors;	/* a command's, the host's limits */
 	unsigned int max_segs;
+	struct mutex io_lock;
+	struct workqueue_struct *wq;
+	struct work_struct complete_work;
+	struct vita_sd_req *inflight;
+	struct completion inflight_done;
 };
 
 static int vita_sd_major;
@@ -102,22 +127,22 @@ static u32 vita_sd_map(struct vita_sd_disk *sdd, sector_t sector, u32 *run)
  * The request's *@count sectors from byte @off as a scatterlist, or as many whole sectors as
  * the host's segments hold (*@count lowered to them); its entries, 0 when none fit
  */
-static unsigned int vita_sd_sg(struct vita_sd_disk *sdd, struct request *rq, u32 off,
-			       u32 *count)
+static unsigned int vita_sd_sg_buf(struct vita_sd *sd, struct scatterlist *sg,
+				   struct request *rq, u32 off, u32 *count)
 {
 	u32 end = off + *count * SD_SECTOR, pos = 0, bytes = 0;
 	struct req_iterator iter;
 	struct bio_vec bv;
 	unsigned int n = 0;
 
-	sg_init_table(sdd->sg, sdd->sd->max_segs);
+	sg_init_table(sg, sd->max_segs);
 	rq_for_each_segment(bv, rq, iter) {
 		u32 from = max(pos, off), to = min(pos + bv.bv_len, end);
 
 		if (from < to) {
-			if (n == sdd->sd->max_segs)
+			if (n == sd->max_segs)
 				break;
-			sg_set_page(&sdd->sg[n++], bv.bv_page, to - from,
+			sg_set_page(&sg[n++], bv.bv_page, to - from,
 				    bv.bv_offset + (from - pos));
 			bytes += to - from;
 		}
@@ -127,17 +152,23 @@ static unsigned int vita_sd_sg(struct vita_sd_disk *sdd, struct request *rq, u32
 	}
 	/* whole sectors: the entries end on the last sector boundary */
 	while (n && bytes % SD_SECTOR) {
-		u32 cut = min(bytes % SD_SECTOR, sdd->sg[n - 1].length);
+		u32 cut = min(bytes % SD_SECTOR, sg[n - 1].length);
 
-		sdd->sg[n - 1].length -= cut;
+		sg[n - 1].length -= cut;
 		bytes -= cut;
-		if (!sdd->sg[n - 1].length)
+		if (!sg[n - 1].length)
 			n--;
 	}
 	if (n)
-		sg_mark_end(&sdd->sg[n - 1]);
+		sg_mark_end(&sg[n - 1]);
 	*count = bytes / SD_SECTOR;
 	return n;
+}
+
+static unsigned int vita_sd_sg(struct vita_sd_disk *sdd, struct request *rq, u32 off,
+			       u32 *count)
+{
+	return vita_sd_sg_buf(sdd->sd, sdd->sg, rq, off, count);
 }
 
 /* Zeros @bytes of @rq's data from byte @off: a hole */
@@ -238,6 +269,152 @@ static blk_status_t vita_sd_do_request(struct vita_sd_disk *sdd, struct request 
 	return status;
 }
 
+static void vita_sd_mrq_done(struct mmc_request *mrq)
+{
+	struct vita_sd_req *vrq = container_of(mrq, struct vita_sd_req, mrq);
+	struct vita_sd *sd = vrq->sd;
+
+	complete(&sd->inflight_done);
+	queue_work(sd->wq, &sd->complete_work);
+}
+
+static void vita_sd_complete_work(struct work_struct *work)
+{
+	struct vita_sd *sd = container_of(work, struct vita_sd, complete_work);
+	struct vita_sd_req *prev = NULL;
+	int err = 0;
+
+	mutex_lock(&sd->io_lock);
+	if (sd->inflight && completion_done(&sd->inflight_done)) {
+		prev = sd->inflight;
+		sd->inflight = NULL;
+		err = prev->cmd.error ?: prev->data.error ?: prev->stop.error;
+		mmc_post_req(sd->card->host, &prev->mrq, err);
+		mmc_retune_release(sd->card->host);
+		mmc_put_card(sd->card, NULL);
+	}
+	mutex_unlock(&sd->io_lock);
+
+	if (prev) {
+		if (err)
+			dev_err_ratelimited(&sd->card->dev, "%s: read of %u sectors: %d\n",
+					    prev->sdd->disk->disk_name, prev->data.blocks, err);
+		blk_mq_end_request(prev->rq, err ? BLK_STS_IOERR : BLK_STS_OK);
+	}
+}
+
+static void vita_sd_drain(struct vita_sd *sd)
+{
+	struct vita_sd_req *prev = NULL;
+	int err = 0;
+
+	mutex_lock(&sd->io_lock);
+	if (sd->inflight) {
+		wait_for_completion(&sd->inflight_done);
+		prev = sd->inflight;
+		sd->inflight = NULL;
+		err = prev->cmd.error ?: prev->data.error ?: prev->stop.error;
+		mmc_post_req(sd->card->host, &prev->mrq, err);
+		mmc_retune_release(sd->card->host);
+		mmc_put_card(sd->card, NULL);
+	}
+	mutex_unlock(&sd->io_lock);
+
+	if (prev) {
+		if (err)
+			dev_err_ratelimited(&sd->card->dev, "%s: read of %u sectors: %d\n",
+					    prev->sdd->disk->disk_name, prev->data.blocks, err);
+		blk_mq_end_request(prev->rq, err ? BLK_STS_IOERR : BLK_STS_OK);
+	}
+}
+
+static bool vita_sd_try_async_read(struct vita_sd_disk *sdd, struct request *rq)
+{
+	struct vita_sd *sd = sdd->sd;
+	struct mmc_card *card = sd->card;
+	struct mmc_host *host = card->host;
+	struct vita_sd_req *vrq = blk_mq_rq_to_pdu(rq);
+	struct vita_sd_req *prev = NULL;
+	u32 total = blk_rq_sectors(rq), count = total, run;
+	u32 card_sector = vita_sd_map(sdd, blk_rq_pos(rq), &run);
+	unsigned int sg_len;
+	int err, prev_err = 0;
+
+	if (!total || total > sd->max_sectors || run < total || card_sector == SD_HOLE)
+		return false;
+
+	sg_len = vita_sd_sg_buf(sd, vrq->sg, rq, 0, &count);
+	if (!sg_len || count != total)
+		return false;
+
+	memset(&vrq->mrq, 0, sizeof(vrq->mrq));
+	memset(&vrq->cmd, 0, sizeof(vrq->cmd));
+	memset(&vrq->stop, 0, sizeof(vrq->stop));
+	memset(&vrq->data, 0, sizeof(vrq->data));
+
+	vrq->sd = sd;
+	vrq->sdd = sdd;
+	vrq->rq = rq;
+	vrq->cmd.opcode = total > 1 ? MMC_READ_MULTIPLE_BLOCK : MMC_READ_SINGLE_BLOCK;
+	vrq->cmd.arg = mmc_card_blockaddr(card) ? card_sector : card_sector * SD_SECTOR;
+	vrq->cmd.flags = MMC_RSP_R1 | MMC_CMD_ADTC;
+	vrq->data.blksz = SD_SECTOR;
+	vrq->data.blocks = total;
+	vrq->data.flags = MMC_DATA_READ;
+	vrq->data.sg = vrq->sg;
+	vrq->data.sg_len = sg_len;
+	mmc_set_data_timeout(&vrq->data, card);
+	vrq->mrq.cmd = &vrq->cmd;
+	vrq->mrq.data = &vrq->data;
+	if (total > 1) {
+		vrq->stop.opcode = MMC_STOP_TRANSMISSION;
+		vrq->stop.flags = MMC_RSP_R1B | MMC_CMD_AC;
+		vrq->mrq.stop = &vrq->stop;
+	}
+	vrq->mrq.done = vita_sd_mrq_done;
+
+	mutex_lock(&sd->io_lock);
+	if (!sd->inflight) {
+		mmc_get_card(card, NULL);
+		mmc_pre_req(host, &vrq->mrq);
+	} else {
+		/* Overlap DMA mapping of the next request with the in-flight transfer */
+		mmc_pre_req(host, &vrq->mrq);
+		wait_for_completion(&sd->inflight_done);
+		prev = sd->inflight;
+		sd->inflight = NULL;
+		prev_err = prev->cmd.error ?: prev->data.error ?: prev->stop.error;
+		mmc_retune_release(host);
+	}
+
+	reinit_completion(&sd->inflight_done);
+	sd->inflight = vrq;
+	err = mmc_start_request(host, &vrq->mrq);
+	if (err) {
+		sd->inflight = NULL;
+		mmc_retune_release(host);
+		mmc_post_req(host, &vrq->mrq, err);
+	}
+
+	if (prev)
+		mmc_post_req(host, &prev->mrq, prev_err);
+	if (err)
+		mmc_put_card(card, NULL);
+	mutex_unlock(&sd->io_lock);
+
+	if (prev) {
+		if (prev_err)
+			dev_err_ratelimited(&card->dev, "%s: read of %u sectors: %d\n",
+					    prev->sdd->disk->disk_name, prev->data.blocks,
+					    prev_err);
+		blk_mq_end_request(prev->rq, prev_err ? BLK_STS_IOERR : BLK_STS_OK);
+	}
+	if (err)
+		blk_mq_end_request(rq, BLK_STS_IOERR);
+
+	return true;
+}
+
 static blk_status_t vita_sd_queue_rq(struct blk_mq_hw_ctx *hctx,
 				     const struct blk_mq_queue_data *bd)
 {
@@ -248,11 +425,18 @@ static blk_status_t vita_sd_queue_rq(struct blk_mq_hw_ctx *hctx,
 	blk_mq_start_request(rq);
 	switch (req_op(rq)) {
 	case REQ_OP_READ:
+		if (vita_sd_try_async_read(sdd, rq))
+			return BLK_STS_OK;
+		vita_sd_drain(sdd->sd);
+		status = vita_sd_do_request(sdd, rq);
+		break;
 	case REQ_OP_WRITE:
+		vita_sd_drain(sdd->sd);
 		status = vita_sd_do_request(sdd, rq);
 		break;
 	case REQ_OP_FLUSH:
 		/* a write ends when the card has programmed it: nothing is held back */
+		vita_sd_drain(sdd->sd);
 		status = BLK_STS_OK;
 		break;
 	default:
@@ -292,7 +476,8 @@ static int vita_sd_add_disk(struct vita_sd *sd, struct vita_sd_disk *sdd, const 
 	sdd->sd = sd;
 	sdd->tag_set.ops = &vita_sd_mq_ops;
 	sdd->tag_set.nr_hw_queues = 1;
-	sdd->tag_set.queue_depth = 4;
+	sdd->tag_set.queue_depth = 32;
+	sdd->tag_set.cmd_size = sizeof(struct vita_sd_req);
 	sdd->tag_set.numa_node = NUMA_NO_NODE;
 	sdd->tag_set.flags = BLK_MQ_F_BLOCKING;
 	ret = blk_mq_alloc_tag_set(&sdd->tag_set);
@@ -310,6 +495,7 @@ static int vita_sd_add_disk(struct vita_sd *sd, struct vita_sd_disk *sdd, const 
 	sdd->disk->minors = VITA_SD_MINORS;
 	strscpy(sdd->disk->disk_name, name, sizeof(sdd->disk->disk_name));
 	set_capacity(sdd->disk, capacity);
+	sdd->disk->bdi->ra_pages = VITA_SD_READAHEAD_KB >> (PAGE_SHIFT - 10);
 	ret = device_add_disk(sd->parent, sdd->disk, NULL);
 	if (ret)
 		goto err_disk;
@@ -417,10 +603,19 @@ static int vita_sd_probe(struct mmc_card *card)
 	sd->parent = &disks->dev;
 	sd->max_sectors = min(host->max_blk_count, host->max_req_size / SD_SECTOR);
 	sd->max_segs = min_t(unsigned int, host->max_segs, SD_MAX_SEGS);
+	mutex_init(&sd->io_lock);
+	init_completion(&sd->inflight_done);
+	INIT_WORK(&sd->complete_work, vita_sd_complete_work);
+	sd->wq = alloc_workqueue("vita-sd", WQ_HIGHPRI | WQ_MEM_RECLAIM, 1);
+	if (!sd->wq) {
+		put_device(&disks->dev);
+		return -ENOMEM;
+	}
 	dev_set_drvdata(&card->dev, sd);
 
 	ret = vita_sd_add_disks(sd);
 	if (ret) {
+		destroy_workqueue(sd->wq);
 		put_device(&disks->dev);
 		return ret;
 	}
@@ -434,15 +629,30 @@ static void vita_sd_remove(struct mmc_card *card)
 	struct vita_sd *sd = dev_get_drvdata(&card->dev);
 	unsigned int i;
 
+	vita_sd_drain(sd);
+	flush_work(&sd->complete_work);
 	pm_runtime_disable(&card->dev);
 	for (i = 0; i < sd->nr_disks; i++)
 		vita_sd_del_disk(&sd->disks[i]);
+	destroy_workqueue(sd->wq);
 	put_device(sd->parent);
 }
+
+static int vita_sd_suspend(struct device *dev)
+{
+	struct vita_sd *sd = dev_get_drvdata(dev);
+
+	vita_sd_drain(sd);
+	flush_work(&sd->complete_work);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(vita_sd_pm_ops, vita_sd_suspend, NULL);
 
 static struct mmc_driver vita_sd_driver = {
 	.drv = {
 		.name = "vita-sd-disks",
+		.pm = pm_sleep_ptr(&vita_sd_pm_ops),
 	},
 	.probe = vita_sd_probe,
 	.remove = vita_sd_remove,

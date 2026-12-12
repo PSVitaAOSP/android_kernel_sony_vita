@@ -32,6 +32,7 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
@@ -224,6 +225,7 @@ struct vita_udc {
 	struct gpio_desc *vbus_gpio;	/* PCH-1000/2000: GPIO0 port 5 */
 	struct gpio_desc *switch_gpio;	/* PCH-1000: GPIO0 port 24 */
 	struct gpio_desc *enable_gpio;	/* PCH-1000/2000: GPIO1 port 3 */
+	struct mutex vbus_lock;
 
 	struct vita_udc_ep ep[VITA_UDC_EPS];
 	struct vita_udc_desc *descs;
@@ -461,6 +463,7 @@ static int vita_udc_start_controller(struct vita_udc *udc)
 	ret = vita_udc_wait_phy(udc);
 	if (ret)
 		return ret;
+	writel(3 << (udc->bus * 4), udc->perv2 + PERV2_VBUS_IRQ);
 
 	spin_lock_irqsave(&udc->lock, flags);
 	udc->int_mask = INT_MASK_DEFAULT;
@@ -1235,13 +1238,31 @@ static void vita_udc_report_vbus(struct vita_udc *udc)
 
 static void vita_udc_vbus_changed(struct vita_udc *udc)
 {
-	bool vbus = vita_udc_vbus_present(udc);
+	bool perv = false, gpio = true, vbus = false;
+	int i;
 
-	if (vbus == udc->vbus)
-		return;
-	udc->vbus = vbus;
-	dev_dbg(udc->dev, "VBUS %s\n", vbus ? "on" : "off");
-	vita_udc_report_vbus(udc);
+	mutex_lock(&udc->vbus_lock);
+	/*
+	 * On PCH-1000/2000 PERV2_VBUS trips immediately on cable plug while the
+	 * external VBUS detector (vbus_gpio) debounces for ~100-300 ms. Wait for
+	 * vbus_gpio to settle while PERV2_VBUS stays high.
+	 */
+	for (i = 0; i < 50; i++) {
+		perv = readl(udc->perv2 + PERV2_VBUS) & BIT(udc->bus);
+		gpio = !udc->vbus_gpio ||
+		       gpiod_get_value_cansleep(udc->vbus_gpio) > 0;
+		vbus = perv && gpio;
+		if (!perv || gpio)
+			break;
+		msleep(10);
+	}
+	if (vbus != udc->vbus) {
+		udc->vbus = vbus;
+		dev_info(udc->dev, "VBUS %s (perv=%d gpio=%d)\n",
+			 vbus ? "on" : "off", perv, gpio);
+		vita_udc_report_vbus(udc);
+	}
+	mutex_unlock(&udc->vbus_lock);
 }
 
 /* VBUS insertion and removal latches, udcd 0x81006870. */
@@ -1563,8 +1584,8 @@ static int vita_udc_start(struct usb_gadget *gadget,
 	spin_lock_irqsave(&udc->lock, flags);
 	udc->driver = driver;
 	spin_unlock_irqrestore(&udc->lock, flags);
-	if (!udc->vbus)
-		usb_udc_vbus_handler(gadget, false);
+	udc->vbus = vita_udc_vbus_present(udc);
+	usb_udc_vbus_handler(gadget, udc->vbus);
 	return 0;
 }
 
@@ -1680,6 +1701,7 @@ static int vita_udc_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	udc->dev = dev;
 	spin_lock_init(&udc->lock);
+	mutex_init(&udc->vbus_lock);
 
 	if (of_property_read_u32(dev->of_node, "vita,usb-bus", &bus) ||
 	    bus < 1 || bus > 2)
@@ -1804,15 +1826,32 @@ static int vita_udc_suspend(struct device *dev)
 static int vita_udc_resume(struct device *dev)
 {
 	struct vita_udc *udc = dev_get_drvdata(dev);
+	bool expect_vbus;
+	u32 val;
 	int ret;
 
 	ret = vita_udc_select_device_mode(udc);
 	if (ret)
 		return ret;
+	/*
+	 * select_device_mode() resets the PHY, so the VBUS comparator can take
+	 * a few ms after PHY_READY to settle. Wait for it when VBUS is expected,
+	 * and ack any reset-induced VBUS_IRQ before sampling so a real edge
+	 * afterwards is never lost.
+	 */
+	expect_vbus = udc->vbus_gpio ?
+		      gpiod_get_value_cansleep(udc->vbus_gpio) > 0 : udc->vbus;
+	if (expect_vbus)
+		readl_poll_timeout(udc->perv2 + PERV2_VBUS, val,
+				   val & BIT(udc->bus), 1000, 50000);
+	writel(3 << (udc->bus * 4), udc->perv2 + PERV2_VBUS_IRQ);
 	udc->vbus = vita_udc_vbus_present(udc);
-	vita_udc_quiesce(udc);
+	dev_dbg(dev, "resume: VBUS %s (perv2=%#x, pullup=%d)\n",
+		udc->vbus ? "on" : "off",
+		readl(udc->perv2 + PERV2_VBUS), udc->pullup);
 	if (udc->pullup && udc->vbus)
 		return vita_udc_start_controller(udc);
+	vita_udc_quiesce(udc);
 	return 0;
 }
 

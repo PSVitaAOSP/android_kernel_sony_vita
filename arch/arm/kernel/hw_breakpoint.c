@@ -1199,19 +1199,25 @@ static int __init arch_hw_breakpoint_init(void)
 		return 0;
 	}
 
+	/*
+	 * We need to tread carefully here because DBGSWENABLE may be
+	 * driven low on this core (e.g. retail PlayStation Vita) and
+	 * there isn't an architected way to determine that. Register
+	 * the undef hook before core_has_os_save_restore() reads DBGOSLSR.
+	 */
+	cpus_read_lock();
+	register_undef_hook(&debug_reg_hook);
+
 	has_ossr = core_has_os_save_restore();
+	if (!cpumask_empty(&debug_err_mask)) {
+		unregister_undef_hook(&debug_reg_hook);
+		cpus_read_unlock();
+		return 0;
+	}
 
 	/* Determine how many BRPs/WRPs are available. */
 	core_num_brps = get_num_brps();
 	core_num_wrps = get_num_wrps();
-
-	/*
-	 * We need to tread carefully here because DBGSWENABLE may be
-	 * driven low on this core and there isn't an architected way to
-	 * determine that.
-	 */
-	cpus_read_lock();
-	register_undef_hook(&debug_reg_hook);
 
 	/*
 	 * Register CPU notifier which resets the breakpoint resources. We

@@ -2408,6 +2408,19 @@ static void vita_vip_remove(struct platform_device *pdev)
 	vip_memory_free(vip);
 }
 
+static int vita_vip_suspend(struct device *dev)
+{
+	struct vita_vip *vip = dev_get_drvdata(dev);
+
+	mutex_lock(&vip->lock);
+	if (vip->on)
+		vip_off(vip);
+	mutex_unlock(&vip->lock);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(vita_vip_pm, vita_vip_suspend, NULL);
+
 static const struct of_device_id vita_vip_of_match[] = {
 	{ .compatible = "sony,vita-vip" },
 	{ }
@@ -2420,6 +2433,7 @@ static struct platform_driver vita_vip_driver = {
 	.driver = {
 		.name = "vita-vip",
 		.of_match_table = vita_vip_of_match,
+		.pm = pm_sleep_ptr(&vita_vip_pm),
 	},
 };
 module_platform_driver(vita_vip_driver);

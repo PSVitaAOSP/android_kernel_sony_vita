@@ -9,6 +9,7 @@
 #include <linux/export.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/syscore_ops.h>
 
 #include "vita-media-bus.h"
 
@@ -17,6 +18,27 @@
 
 static DEFINE_MUTEX(bus_lock);
 static bool bus_on;
+
+/* Suspend to RAM powers off the media bus; re-run SMC 0x110 on the next start. */
+static void vita_media_bus_syscore_resume(void *data)
+{
+	bus_on = false;
+}
+
+static const struct syscore_ops vita_media_bus_syscore_ops = {
+	.resume = vita_media_bus_syscore_resume,
+};
+
+static struct syscore vita_media_bus_syscore = {
+	.ops = &vita_media_bus_syscore_ops,
+};
+
+static int __init vita_media_bus_init(void)
+{
+	register_syscore(&vita_media_bus_syscore);
+	return 0;
+}
+subsys_initcall(vita_media_bus_init);
 
 static u32 bus_smc(u32 bus, u32 command)
 {

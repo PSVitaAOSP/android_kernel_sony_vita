@@ -88,6 +88,8 @@ struct vita_syscon_ts {
 	struct mutex lock;		/* serialises open/close */
 	unsigned int users;
 	int port_mask;
+	unsigned int front_idle;
+	unsigned int rear_idle;
 };
 
 struct touch_finger {
@@ -457,6 +459,14 @@ static void vita_syscon_ts_poll(struct input_dev *input_dev)
 	if (count < 0)
 		return;
 
+	if (count > 0) {
+		if (ts->front_idle >= 30)
+			input_set_poll_interval(input_dev, 16);
+		ts->front_idle = 0;
+	} else if (ts->front_idle < 30 && ++ts->front_idle == 30) {
+		input_set_poll_interval(input_dev, 50);
+	}
+
 	vita_syscon_ts_report(input_dev, fingers, count,
 			      TOUCH_FRONT_MAX_X, TOUCH_FRONT_MAX_Y);
 }
@@ -471,6 +481,14 @@ static void vita_syscon_ts_rear_poll(struct input_dev *input_dev)
 				TOUCH_MAX_REPORT_BACK);
 	if (count < 0)
 		return;
+
+	if (count > 0) {
+		if (ts->rear_idle >= 30)
+			input_set_poll_interval(input_dev, 16);
+		ts->rear_idle = 0;
+	} else if (ts->rear_idle < 30 && ++ts->rear_idle == 30) {
+		input_set_poll_interval(input_dev, 80);
+	}
 
 	vita_syscon_ts_report(input_dev, fingers, count,
 			      TOUCH_BACK_MAX_X, TOUCH_BACK_MAX_Y);

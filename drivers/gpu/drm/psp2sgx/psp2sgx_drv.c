@@ -143,7 +143,7 @@ static const struct file_operations psp2sgx_fops = {
 };
 
 static const struct drm_driver psp2sgx_driver = {
-	.driver_features = DRIVER_RENDER | DRIVER_GEM | DRIVER_SYNCOBJ,
+	.driver_features = DRIVER_RENDER | DRIVER_GEM | DRIVER_SYNCOBJ | DRIVER_SYNCOBJ_TIMELINE,
 	.open = psp2sgx_open,
 	.postclose = psp2sgx_postclose,
 	.ioctls = psp2sgx_ioctls,

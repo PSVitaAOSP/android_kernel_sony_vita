@@ -256,6 +256,7 @@ struct vita_msif_disk {
 	struct gendisk *disk;
 	/* NULL for the whole card */
 	struct vita_msif_extent *extents;
+	sector_t *extent_end;
 	unsigned int nr_extents;
 };
 
@@ -596,23 +597,30 @@ static int ms_read_sector(struct vita_msif *ms, u8 cmd, u32 sector)
  */
 static u32 vita_msif_map(struct vita_msif_disk *md, sector_t sector, u32 *run)
 {
-	unsigned int i;
+	unsigned int lo = 0, hi = md->nr_extents;
+	sector_t prev;
 
 	if (!md->extents) {
 		*run = sector < U32_MAX ? U32_MAX - (u32)sector : 0;
 		return sector < U32_MAX ? sector : U32_MAX;
 	}
-	for (i = 0; i < md->nr_extents; i++) {
-		if (sector < md->extents[i].count) {
-			*run = md->extents[i].count - sector;
-			if (md->extents[i].start == MSIF_HOLE)
-				return MSIF_HOLE;
-			return md->extents[i].start + sector;
-		}
-		sector -= md->extents[i].count;
+	while (lo < hi) {
+		unsigned int mid = lo + (hi - lo) / 2;
+
+		if (sector < md->extent_end[mid])
+			hi = mid;
+		else
+			lo = mid + 1;
 	}
-	*run = 0;
-	return U32_MAX;
+	if (lo >= md->nr_extents) {
+		*run = 0;
+		return U32_MAX;
+	}
+	prev = lo ? md->extent_end[lo - 1] : 0;
+	*run = md->extent_end[lo] - sector;
+	if (md->extents[lo].start == MSIF_HOLE)
+		return MSIF_HOLE;
+	return md->extents[lo].start + (sector - prev);
 }
 
 /* Steps the chain position past @bytes of a hole. */
@@ -1017,7 +1025,9 @@ static int vita_msif_add_disks(struct vita_msif *ms, sector_t card_sectors)
 		md->nr_extents = count / 2;
 		md->extents = devm_kcalloc(ms->dev, md->nr_extents,
 					   sizeof(*md->extents), GFP_KERNEL);
-		if (!md->extents) {
+		md->extent_end = devm_kcalloc(ms->dev, md->nr_extents,
+					      sizeof(*md->extent_end), GFP_KERNEL);
+		if (!md->extents || !md->extent_end) {
 			ret = -ENOMEM;
 			goto err;
 		}
@@ -1035,6 +1045,7 @@ static int vita_msif_add_disks(struct vita_msif *ms, sector_t card_sectors)
 				goto err;
 			}
 			capacity += e->count;
+			md->extent_end[i] = capacity;
 			if (e->start == MSIF_HOLE)
 				holes += e->count;
 		}

@@ -280,11 +280,17 @@ int psp2sgx_ioctl_bo_create(struct drm_device *drm, void *data,
 	    args->size > SZ_256M)
 		return -EINVAL;
 
-	/* CDRAM when there is a region, full or not (no system memory then) */
-	if (sgx->cdram.size)
+	/* Prefer CDRAM when available; fall back to shmem on -ENOMEM unless
+	 * CDRAM is strictly required (scanout/VIP PSP2SGX_BO_CDRAM or scene heap). */
+	if (sgx->cdram.size) {
 		obj = psp2sgx_cdram_create(sgx, args->size);
-	else
+		if (PTR_ERR(obj) == -ENOMEM &&
+		    !(args->flags & PSP2SGX_BO_CDRAM) &&
+		    heap != PSP2SGX_BO_HEAP_SCENE)
+			obj = create_shmem(sgx, args->size);
+	} else {
 		obj = create_shmem(sgx, args->size);
+	}
 	if (IS_ERR(obj))
 		return PTR_ERR(obj);
 	bo = to_psp2sgx_bo(obj);

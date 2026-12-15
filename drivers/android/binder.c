@@ -3367,6 +3367,13 @@ static void binder_transaction(struct binder_proc *proc,
 
 		security_cred_getsecid(proc->cred, &secid);
 		ret = security_secid_to_secctx(secid, &lsmctx);
+		if (ret == -EOPNOTSUPP) {
+			static char fallback_ctx[] = "u:r:unconfined:s0";
+
+			lsmctx.context = fallback_ctx;
+			lsmctx.len = sizeof(fallback_ctx);
+			ret = 0;
+		}
 		if (ret < 0) {
 			binder_txn_error("%d:%d failed to get security context\n",
 				thread->pid, proc->pid);

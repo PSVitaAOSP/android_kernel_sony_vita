@@ -66,11 +66,25 @@
 /* the device whose region psp2sgx_cdram_alloc() serves other drivers from */
 static struct psp2sgx_device *cdram_owner;
 
+/* 1 MiB cached WC mapping for cdram_clear() to avoid per-BO ioremap/TLB shootdowns */
+static DEFINE_MUTEX(cdram_clear_lock);
+static phys_addr_t cdram_clear_pa;
+static size_t cdram_clear_len;
+static void __iomem *cdram_clear_va;
+
 static void cdram_release(struct drm_device *drm, void *data)
 {
 	struct psp2sgx_cdram *c = data;
 
 	WRITE_ONCE(cdram_owner, NULL);
+	mutex_lock(&cdram_clear_lock);
+	if (cdram_clear_va) {
+		iounmap(cdram_clear_va);
+		cdram_clear_va = NULL;
+		cdram_clear_pa = 0;
+		cdram_clear_len = 0;
+	}
+	mutex_unlock(&cdram_clear_lock);
 	if (drm_mm_node_allocated(&c->boot_fb))
 		drm_mm_remove_node(&c->boot_fb);
 	drm_mm_takedown(&c->mm);
@@ -138,17 +152,41 @@ int psp2sgx_cdram_init(struct psp2sgx_device *sgx)
 
 static int cdram_clear(phys_addr_t pa, size_t size)
 {
-	while (size) {
-		size_t n = min_t(size_t, size, CDRAM_CLEAR_CHUNK);
-		void __iomem *p = ioremap_wc(pa, n);
+	struct psp2sgx_device *sgx = READ_ONCE(cdram_owner);
+	phys_addr_t region_end = sgx ? sgx->cdram.base + sgx->cdram.size : 0;
 
-		if (!p)
-			return -ENOMEM;
-		memset_io(p, 0, n);
-		iounmap(p);
+	mutex_lock(&cdram_clear_lock);
+	while (size) {
+		phys_addr_t base = ALIGN_DOWN(pa, CDRAM_CLEAR_CHUNK);
+		size_t map_len = CDRAM_CLEAR_CHUNK;
+		size_t off, n;
+
+		if (region_end && base + map_len > region_end)
+			map_len = region_end - base;
+		off = pa - base;
+		n = min_t(size_t, size, map_len - off);
+
+		if (!cdram_clear_va || cdram_clear_pa != base || cdram_clear_len < map_len) {
+			if (cdram_clear_va) {
+				iounmap(cdram_clear_va);
+				cdram_clear_va = NULL;
+			}
+			cdram_clear_va = ioremap_wc(base, map_len);
+			if (!cdram_clear_va) {
+				cdram_clear_pa = 0;
+				cdram_clear_len = 0;
+				mutex_unlock(&cdram_clear_lock);
+				return -ENOMEM;
+			}
+			cdram_clear_pa = base;
+			cdram_clear_len = map_len;
+		}
+		/* WC memory is normal non-cacheable: memset uses 32-byte stmia bursts */
+		memset((void __force *)cdram_clear_va + off, 0, n);
 		pa += n;
 		size -= n;
 	}
+	mutex_unlock(&cdram_clear_lock);
 	/* out of the write buffer before the GPU or another process looks */
 	wmb();
 	return 0;

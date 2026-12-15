@@ -85,6 +85,7 @@ struct vita_sd_disk {
 	struct blk_mq_tag_set tag_set;
 	struct gendisk *disk;
 	struct vita_sd_extent *extents;
+	sector_t *extent_end;
 	unsigned int nr_extents;
 	struct scatterlist sg[SD_MAX_SEGS];	/* the run being transferred */
 };
@@ -108,19 +109,27 @@ static int vita_sd_major;
 /* The card sector of disk sector @sector and how many follow it there, or SD_HOLE */
 static u32 vita_sd_map(struct vita_sd_disk *sdd, sector_t sector, u32 *run)
 {
-	unsigned int i;
+	unsigned int lo = 0, hi = sdd->nr_extents;
+	sector_t prev;
 
-	for (i = 0; i < sdd->nr_extents; i++) {
-		if (sector < sdd->extents[i].count) {
-			*run = sdd->extents[i].count - sector;
-			if (sdd->extents[i].start == SD_HOLE)
-				return SD_HOLE;
-			return sdd->extents[i].start + sector;
-		}
-		sector -= sdd->extents[i].count;
+	while (lo < hi) {
+		unsigned int mid = lo + (hi - lo) / 2;
+
+		if (sector < sdd->extent_end[mid])
+			hi = mid;
+		else
+			lo = mid + 1;
 	}
-	*run = 0;
-	return U32_MAX;
+	if (lo >= sdd->nr_extents) {
+		*run = 0;
+		return U32_MAX;
+	}
+	prev = lo ? sdd->extent_end[lo - 1] : 0;
+	sector -= prev;
+	*run = sdd->extents[lo].count - sector;
+	if (sdd->extents[lo].start == SD_HOLE)
+		return SD_HOLE;
+	return sdd->extents[lo].start + sector;
 }
 
 /*
@@ -197,7 +206,7 @@ static int vita_sd_transfer(struct vita_sd_disk *sdd, bool write, u32 sector, u3
 {
 	struct mmc_card *card = sdd->sd->card;
 	struct mmc_request mrq = {};
-	struct mmc_command cmd = {}, stop = {};
+	struct mmc_command cmd = {}, stop = {}, sbc = {};
 	struct mmc_data data = {};
 	int err;
 
@@ -214,12 +223,19 @@ static int vita_sd_transfer(struct vita_sd_disk *sdd, bool write, u32 sector, u3
 	mrq.cmd = &cmd;
 	mrq.data = &data;
 	if (count > 1) {
-		stop.opcode = MMC_STOP_TRANSMISSION;
-		stop.flags = MMC_RSP_R1B | MMC_CMD_AC;
-		mrq.stop = &stop;
+		if (write && mmc_card_can_cmd23(card)) {
+			sbc.opcode = MMC_SET_BLOCK_COUNT;
+			sbc.arg = count;
+			sbc.flags = MMC_RSP_R1 | MMC_CMD_AC;
+			mrq.sbc = &sbc;
+		} else {
+			stop.opcode = MMC_STOP_TRANSMISSION;
+			stop.flags = MMC_RSP_R1B | MMC_CMD_AC;
+			mrq.stop = &stop;
+		}
 	}
 	mmc_wait_for_req(card->host, &mrq);
-	err = cmd.error ?: data.error ?: stop.error;
+	err = sbc.error ?: cmd.error ?: data.error ?: stop.error;
 	if (!err && write)
 		/* the card programs what it took: the next command waits for it */
 		err = mmc_poll_for_busy(card, SD_WRITE_TIMEOUT_MS, false, MMC_BUSY_IO);
@@ -544,7 +560,9 @@ static int vita_sd_add_disks(struct vita_sd *sd)
 		sdd->nr_extents = count / 2;
 		sdd->extents = devm_kcalloc(dev, sdd->nr_extents, sizeof(*sdd->extents),
 					    GFP_KERNEL);
-		if (!sdd->extents) {
+		sdd->extent_end = devm_kcalloc(dev, sdd->nr_extents, sizeof(*sdd->extent_end),
+					       GFP_KERNEL);
+		if (!sdd->extents || !sdd->extent_end) {
 			ret = -ENOMEM;
 			goto err;
 		}
@@ -559,6 +577,7 @@ static int vita_sd_add_disks(struct vita_sd *sd)
 				goto err;
 			}
 			capacity += e->count;
+			sdd->extent_end[i] = capacity;
 		}
 		snprintf(name, sizeof(name), "vita%s", label);
 		ret = vita_sd_add_disk(sd, sdd, name, capacity);

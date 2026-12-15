@@ -675,7 +675,12 @@ static int vita_syscon_ts_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	return input_register_device(ts->rear_input);
+	ret = input_register_device(ts->rear_input);
+	if (ret)
+		return ret;
+
+	device_enable_async_suspend(&pdev->dev);
+	return 0;
 }
 
 static const struct of_device_id vita_syscon_ts_of_match[] = {

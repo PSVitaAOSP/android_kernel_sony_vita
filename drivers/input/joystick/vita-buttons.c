@@ -68,6 +68,9 @@ struct vita_syscon_buttons {
 	struct vita_syscon *syscon;
 	struct input_dev *input;
 	struct device *dev;
+	u8 last_payload[8];
+	unsigned int idle_polls;
+	bool slow;
 };
 
 static int vita_syscon_buttons_set_analog(struct vita_syscon *syscon, bool enable)
@@ -109,6 +112,23 @@ static void vita_syscon_buttons_poll(struct input_dev *input)
 	input_report_switch(input, SW_HEADPHONE_INSERT, !!(buttons & CTRL_HEADPHONE));
 
 	input_sync(input);
+
+	/* Back off Syscon SPI polling (16 ms -> 50 ms) after ~500 ms idle */
+	if (memcmp(pad->last_payload, payload, 4) != 0 ||
+	    abs((int)payload[4] - (int)pad->last_payload[4]) > 2 ||
+	    abs((int)payload[5] - (int)pad->last_payload[5]) > 2 ||
+	    abs((int)payload[6] - (int)pad->last_payload[6]) > 2 ||
+	    abs((int)payload[7] - (int)pad->last_payload[7]) > 2) {
+		memcpy(pad->last_payload, payload, 8);
+		pad->idle_polls = 0;
+		if (pad->slow) {
+			input_set_poll_interval(input, 16);
+			pad->slow = false;
+		}
+	} else if (!pad->slow && ++pad->idle_polls >= 32) {
+		input_set_poll_interval(input, 50);
+		pad->slow = true;
+	}
 }
 
 static int vita_syscon_buttons_probe(struct platform_device *pdev)

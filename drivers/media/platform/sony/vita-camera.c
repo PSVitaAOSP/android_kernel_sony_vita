@@ -15,7 +15,7 @@
  *   buffer as YUV 4:2:0, as SceCamera converts its 4:2:0 output.
  * - The sensor scripts are SceCamera's entries {register, value, mask}: a mask other than 0xFF
  *   is a read-modify-write, runs of consecutive registers go in one write of up to 60 bytes,
- *   and the camera's flip bits (0x3820 front, 0x3821 back) are inverted on the way. The start
+ *   and the camera's flip bits (0x3820 VFLIP and 0x3821 HMIRROR) are inverted on the way. The start
  *   table is what SceCamera wrote for VGA YUV 4:2:2 at 30 fps (traced in the Vita QEMU emulator,
  *   the masks from camera.skprx's frame-rate scripts), its flip registers as camera.skprx's
  *   tables hold them, before the inversion (0x3820 0x00, 0x3821 0x10).
@@ -94,8 +94,8 @@
 #define OV_STREAM		0x0100
 #define OV_SOFT_RESET		0x0103
 #define OV_CHIP_ID		0x300a
-#define OV_FLIP_FRONT		0x3820
-#define OV_FLIP_BACK		0x3821
+#define OV_VFLIP		0x3820
+#define OV_HMIRROR		0x3821
 #define OV_FLIP_BITS		0x06
 #define OV_BURST		60
 #define OV_CHIP_ID_VALUE	0x7735
@@ -258,7 +258,6 @@ static int vita_cam_sensor_read(struct vita_cam_port *port, u16 reg, u8 *val)
 static int vita_cam_sensor_script(struct vita_cam_port *port, const struct vita_cam_reg *regs,
 				  unsigned int count)
 {
-	u16 flip = port->camera ? OV_FLIP_BACK : OV_FLIP_FRONT;
 	u8 burst[OV_BURST];
 	unsigned int i, n = 0;
 	u16 start = 0;
@@ -274,7 +273,7 @@ static int vita_cam_sensor_script(struct vita_cam_port *port, const struct vita_
 				return ret;
 			val = (val & ~r->mask) | (r->val & r->mask);
 		}
-		if (r->reg == flip)
+		if (r->reg == OV_VFLIP || r->reg == OV_HMIRROR)
 			val ^= OV_FLIP_BITS;
 		if (!n)
 			start = r->reg;

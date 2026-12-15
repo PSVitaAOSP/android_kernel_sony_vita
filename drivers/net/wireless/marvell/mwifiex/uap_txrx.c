@@ -356,7 +356,13 @@ int mwifiex_uap_recv_packet(struct mwifiex_private *priv,
 		skb->truesize += (skb->len - MWIFIEX_RX_DATA_BUF_SIZE);
 
 	/* Forward multicast/broadcast packet to upper layer*/
-	netif_rx(skb);
+	if (priv->gro_cells_ready) {
+		local_bh_disable();
+		gro_cells_receive(&priv->gro_cells, skb);
+		local_bh_enable();
+	} else {
+		netif_rx(skb);
+	}
 	return 0;
 }
 

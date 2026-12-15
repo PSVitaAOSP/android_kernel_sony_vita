@@ -576,7 +576,13 @@ int mwifiex_recv_packet(struct mwifiex_private *priv, struct sk_buff *skb)
 	    (skb->truesize > MWIFIEX_RX_DATA_BUF_SIZE))
 		skb->truesize += (skb->len - MWIFIEX_RX_DATA_BUF_SIZE);
 
-	netif_rx(skb);
+	if (priv->gro_cells_ready) {
+		local_bh_disable();
+		gro_cells_receive(&priv->gro_cells, skb);
+		local_bh_enable();
+	} else {
+		netif_rx(skb);
+	}
 	return 0;
 }
 

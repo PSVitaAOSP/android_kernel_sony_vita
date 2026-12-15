@@ -19,6 +19,7 @@
 #include <linux/if_arp.h>
 #include <linux/etherdevice.h>
 #include <net/sock.h>
+#include <net/gro_cells.h>
 #include <linux/vmalloc.h>
 #include <linux/firmware.h>
 #include <linux/ctype.h>
@@ -536,6 +537,8 @@ struct mwifiex_private {
 	/* track consecutive timeout */
 	u8 tx_timeout_cnt;
 	struct net_device *netdev;
+	struct gro_cells gro_cells;
+	bool gro_cells_ready;
 	struct net_device_stats stats;
 	u32 curr_pkt_filter;
 	u32 bss_mode;

@@ -70,6 +70,15 @@ struct vita_syscon_buttons {
 	struct device *dev;
 };
 
+static int vita_syscon_buttons_set_analog(struct vita_syscon *syscon, bool enable)
+{
+	u32 mode = 0;
+
+	if (enable)
+		mode = syscon->baryon_version < 0x90202 ? 1 : 3;
+	return syscon->short_command_write(syscon, 0x180, mode, 2);
+}
+
 static void vita_syscon_buttons_poll(struct input_dev *input)
 {
 	struct vita_syscon_buttons *pad = input_get_drvdata(input);
@@ -148,6 +157,10 @@ static int vita_syscon_buttons_probe(struct platform_device *pdev)
 
 	input_set_poll_interval(idev, 16);
 
+	err = vita_syscon_buttons_set_analog(syscon, true);
+	if (err)
+		dev_warn(pad->dev, "failed to enable analog sampling: %d\n", err);
+
 	err = input_register_device(idev);
 	if (err) {
 		dev_err(pad->dev,
@@ -184,6 +197,14 @@ static int vita_syscon_buttons_ticks(struct vita_syscon *syscon, u16 cmd, u32 *t
 	return 0;
 }
 
+static int vita_syscon_buttons_suspend(struct device *dev)
+{
+	struct vita_syscon_buttons *pad = dev_get_drvdata(dev);
+
+	vita_syscon_buttons_set_analog(pad->syscon, false);
+	return 0;
+}
+
 static int vita_syscon_buttons_resume(struct device *dev)
 {
 	struct vita_syscon_buttons *pad = dev_get_drvdata(dev);
@@ -191,6 +212,8 @@ static int vita_syscon_buttons_resume(struct device *dev)
 	unsigned int reason;
 	u32 now, alarm;
 	int ret;
+
+	vita_syscon_buttons_set_analog(pad->syscon, true);
 
 	memset(data, 0, sizeof(data));
 	ret = pad->syscon->command_read(pad->syscon, 0x0010, data, sizeof(data));
@@ -215,7 +238,9 @@ static int vita_syscon_buttons_resume(struct device *dev)
 	return 0;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(vita_syscon_buttons_pm, NULL, vita_syscon_buttons_resume);
+static DEFINE_SIMPLE_DEV_PM_OPS(vita_syscon_buttons_pm,
+				vita_syscon_buttons_suspend,
+				vita_syscon_buttons_resume);
 
 static const struct of_device_id vita_syscon_buttons_of_match[] = {
 	{ .compatible = "vita,syscon-buttons" },

@@ -113,7 +113,7 @@ static void vita_syscon_buttons_poll(struct input_dev *input)
 
 	input_sync(input);
 
-	/* Back off Syscon SPI polling (16 ms -> 50 ms) after ~500 ms idle */
+	/* Back off Syscon SPI polling (8 ms -> 50 ms) after ~2 s idle */
 	if (memcmp(pad->last_payload, payload, 4) != 0 ||
 	    abs((int)payload[4] - (int)pad->last_payload[4]) > 2 ||
 	    abs((int)payload[5] - (int)pad->last_payload[5]) > 2 ||
@@ -122,10 +122,10 @@ static void vita_syscon_buttons_poll(struct input_dev *input)
 		memcpy(pad->last_payload, payload, 8);
 		pad->idle_polls = 0;
 		if (pad->slow) {
-			input_set_poll_interval(input, 16);
+			input_set_poll_interval(input, 8);
 			pad->slow = false;
 		}
-	} else if (!pad->slow && ++pad->idle_polls >= 32) {
+	} else if (!pad->slow && ++pad->idle_polls >= 250) {
 		input_set_poll_interval(input, 50);
 		pad->slow = true;
 	}
@@ -175,7 +175,7 @@ static int vita_syscon_buttons_probe(struct platform_device *pdev)
 		return err;
 	}
 
-	input_set_poll_interval(idev, 16);
+	input_set_poll_interval(idev, 8);
 
 	err = vita_syscon_buttons_set_analog(syscon, true);
 	if (err)

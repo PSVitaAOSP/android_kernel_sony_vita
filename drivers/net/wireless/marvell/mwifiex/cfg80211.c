@@ -444,6 +444,7 @@ mwifiex_cfg80211_set_power_mgmt(struct wiphy *wiphy,
 {
 	struct mwifiex_private *priv = mwifiex_netdev_get_priv(dev);
 	u32 ps_mode;
+	int ret;
 
 	if (timeout)
 		mwifiex_dbg(priv->adapter, INFO,
@@ -451,7 +452,17 @@ mwifiex_cfg80211_set_power_mgmt(struct wiphy *wiphy,
 
 	ps_mode = enabled;
 
-	return mwifiex_drv_set_power(priv, &ps_mode);
+	ret = mwifiex_drv_set_power(priv, &ps_mode);
+	if (!ret && priv->bss_type != MWIFIEX_BSS_TYPE_UAP) {
+		struct mwifiex_ds_auto_ds auto_ds = {
+			.auto_ds = enabled ? DEEP_SLEEP_ON : DEEP_SLEEP_OFF,
+			.idle_time = DEEP_SLEEP_IDLE_TIME,
+		};
+		mwifiex_send_cmd(priv, HostCmd_CMD_802_11_PS_MODE_ENH,
+				 enabled ? EN_AUTO_PS : DIS_AUTO_PS,
+				 BITMAP_AUTO_DS, &auto_ds, false);
+	}
+	return ret;
 }
 
 /*

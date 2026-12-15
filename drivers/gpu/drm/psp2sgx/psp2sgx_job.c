@@ -1550,7 +1550,7 @@ static struct dma_fence *mk_run_job(struct psp2sgx_job *job, struct dma_fence *f
 		err = mk_publish(job, fence);
 	mutex_unlock(&sgx->hw_lock);
 	if (err) {
-		kfree(fence);
+		kmem_cache_free(psp2sgx_fence_cache, fence);
 		return ERR_PTR(err);
 	}
 	return fence;
@@ -1900,11 +1900,20 @@ int psp2sgx_sched_init(struct psp2sgx_device *sgx)
 	sgx->fence_context = dma_fence_context_alloc(1);
 	spin_lock_init(&sgx->fence_lock);
 	err = mk_jobs_init(sgx);
-	if (err)
+	if (err) {
+		kmem_cache_destroy(psp2sgx_fence_cache);
+		kmem_cache_destroy(psp2sgx_job_cache);
+		psp2sgx_fence_cache = NULL;
+		psp2sgx_job_cache = NULL;
 		return err;
+	}
 	err = drm_sched_init(&sgx->sched, &args);
 	if (err) {
 		mk_jobs_fini(sgx);
+		kmem_cache_destroy(psp2sgx_fence_cache);
+		kmem_cache_destroy(psp2sgx_job_cache);
+		psp2sgx_fence_cache = NULL;
+		psp2sgx_job_cache = NULL;
 		return err;
 	}
 	/* before drm_dev_register() */

@@ -234,6 +234,7 @@ struct vita_display {
 	unsigned int lcd_bl_level;	/* the backlight register's value now */
 	int irq;			/* DSI0's, or DSI1's on the PS TV */
 	u32 soc_rev;
+	u32 iftuc_merge;
 
 	spinlock_t perv_lock;		/* Pervasive read-modify-writes */
 	struct mutex panel_lock;	/* SPI2 transfers and the panel state */
@@ -650,6 +651,7 @@ static void vita_iftu_enable_plane(struct vita_display *vd, int plane)
 	if (plane == PLANE_B) {
 		/* merge setting 0x80 (off) until SetMergeSetting */
 		writel(0, vd->iftuc + IFTUC_MERGE);
+		vd->iftuc_merge = 0;
 		ctl &= ~BIT(0);
 		ctl &= ~BIT(4);
 	} else {
@@ -685,6 +687,7 @@ static void vita_iftu_disable_plane(struct vita_display *vd, int plane)
 static void vita_iftu_merge(struct vita_display *vd)
 {
 	writel(0, vd->iftuc + IFTUC_MERGE);
+	vd->iftuc_merge = 0;
 	writel(readl(vd->iftuc + IFTUC_CONTROL) | BIT(0), vd->iftuc + IFTUC_CONTROL);
 	vita_iftu_set_alpha(vd->iftu[PLANE_A], 0);
 	vita_iftu_set_alpha(vd->iftu[PLANE_B], 0x100);
@@ -1297,6 +1300,7 @@ static void vita_head_enable(struct vita_display *vd)
 	vita_iftu_plane_regs(vd->iftu[PLANE_B], oled_csc1, oled_csc2, 0x100, OLED_WIDTH,
 			     OLED_HEIGHT);
 	writel(2, vd->iftuc + IFTUC_MERGE);
+	vd->iftuc_merge = 2;
 	writel(0, vd->iftuc + IFTUC_SELECT(PLANE_B));
 	writel(BIT(0), vd->iftuc + IFTUC_CONTROL);
 	writel(1, vd->iftuc + IFTUC_START);
@@ -1649,8 +1653,9 @@ static void vita_overlay_plane_atomic_update(struct drm_plane *plane,
 	}
 	vita_iftu_set_alpha(vd->iftu[PLANE_B],
 			    new->pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE ? 0x100 : 0xff);
-	if (readl(vd->iftuc + IFTUC_MERGE) != 2) {
+	if (vd->iftuc_merge != 2) {
 		writel(2, vd->iftuc + IFTUC_MERGE);
+		vd->iftuc_merge = 2;
 		writel(BIT(0), vd->iftuc + IFTUC_CONTROL);
 		writel(1, vd->iftuc + IFTUC_START);
 		readl(vd->iftuc + IFTUC_START);

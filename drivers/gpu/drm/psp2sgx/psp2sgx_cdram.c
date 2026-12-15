@@ -211,7 +211,7 @@ int psp2sgx_cdram_reserve(struct psp2sgx_device *sgx, size_t size, size_t align,
 	size = PAGE_ALIGN(size);
 	mutex_lock(&c->lock);
 	err = drm_mm_insert_node_generic(&c->mm, node, size, max_t(size_t, align, PAGE_SIZE), 0,
-					 DRM_MM_INSERT_BEST);
+					 size >= 0x100000 ? DRM_MM_INSERT_HIGH : DRM_MM_INSERT_LOW);
 	if (!err) {
 		c->used += size;
 		c->peak = max(c->peak, c->used);
@@ -459,8 +459,8 @@ struct drm_gem_object *psp2sgx_cdram_create(struct psp2sgx_device *sgx,
 		return ERR_PTR(-ENOMEM);
 
 	mutex_lock(&c->lock);
-	err = drm_mm_insert_node_generic(&c->mm, &cbo->node, size, PAGE_SIZE,
-					 0, DRM_MM_INSERT_BEST);
+	err = drm_mm_insert_node_generic(&c->mm, &cbo->node, size, PAGE_SIZE, 0,
+					 size >= 0x100000 ? DRM_MM_INSERT_HIGH : DRM_MM_INSERT_LOW);
 	if (!err) {
 		c->used += size;
 		c->peak = max(c->peak, c->used);

@@ -178,6 +178,7 @@ struct vita_vip {
 	phys_addr_t frame_pa;
 	u32 frame_size;
 	u32 width, height, refs;	/* the query's picture size and references */
+	u32 last_w, last_h, last_refs, last_len;	/* cached query result */
 	void *frame_va;
 	struct vita_iftu2 *iftu2;
 	void *work[2];			/* buffers 4 and 8 */
@@ -883,6 +884,13 @@ static int vip_stream_start(struct vita_vip *vip)
 
 	if (vip->on)
 		vip_off(vip);
+	if (!vip->frame_va && vip->last_len &&
+	    vip->last_w == vip->width && vip->last_h == vip->height &&
+	    vip->last_refs == vip->refs) {
+		ret = vip_memory(vip, vip->last_len);
+		if (ret)
+			return ret;
+	}
 	ret = vip_on(vip);
 	if (ret)
 		return ret;
@@ -891,9 +899,13 @@ static int vip_stream_start(struct vita_vip *vip)
 		vip_off(vip);
 		return ret;
 	}
+	vip->last_w = vip->width;
+	vip->last_h = vip->height;
+	vip->last_refs = vip->refs;
+	vip->last_len = len;
 	aligned = ALIGN(len, VIP_FRAME_GRAIN);
 	if (vip->frame_va && !vip_sizes(vip, &work, &ring) &&
-	    vip->frame_size == aligned && vip->work_size == work && vip->ring_size == ring) {
+	    vip->frame_size >= aligned && vip->work_size == work && vip->ring_size == ring) {
 		/* Frame/work/ring memory already allocated and P2 windows programmed in vip_on */
 		goto open_stream;
 	}

@@ -327,6 +327,7 @@ struct vnz_avcenc {
 	unsigned int generation;
 	bool engine_created;
 	bool enc_created;
+	bool stopped;
 
 	struct vnz_cdram_buf ctrl;
 	struct vnz_cdram_buf eng_work;
@@ -1016,12 +1017,28 @@ static void vnz_avcenc_destroy(struct vnz_dec *dec)
 	if (!avc)
 		return;
 	if (vnz->on && !vnz->dead && avc->generation == vnz->generation) {
-		if (avc->enc_created)
+		if (avc->enc_created) {
+			if (!avc->stopped) {
+				struct vnz_avcenc_ctrl *enc =
+					avc->ctrl.va + VNZ_AVC_OFF_ENC;
+
+				enc->slot[enc->cur_slot & 1u].encode_cmd =
+					VNZ_AVC_CMD_FLUSH;
+				enc->slot[enc->cur_slot & 1u].out_au_count = 0;
+				enc->au_max_out = 1;
+				wmb();
+				vnz_call(vnz, CMD_AVCENC_STOP,
+					 avc->ctrl.pa + VNZ_AVC_OFF_ENC, 0,
+					 sizeof(struct vnz_avcenc_ctrl), 0,
+					 &result);
+				avc->stopped = true;
+			}
 			vnz_call(vnz, CMD_AVCENC_DELETE,
 				 avc->ctrl.pa + VNZ_AVC_OFF_ENC,
 				 avc->ctrl.pa + VNZ_AVC_OFF_ENG,
 				 sizeof(struct vnz_avcenc_ctrl),
 				 sizeof(struct vnz_vid_engine_ctrl), &result);
+		}
 		if (avc->engine_created)
 			vnz_call(vnz, CMD_VID_ENG_DELETE,
 				 avc->ctrl.pa + VNZ_AVC_OFF_ENG, 0,
@@ -1073,10 +1090,15 @@ static long vnz_avcenc_open_ioctl(struct vnz_dec *dec, void __user *arg)
 	if (!req.level_idc)
 		req.level_idc = vnz_avc_auto_level(req.width, req.height,
 						   req.num_units_in_tick, req.time_scale);
+	/*
+	 * CMD_AVCENC_CREATE generates SPS with log2_max_frame_num_minus4 = 4
+	 * (8-bit frame_num, max 256) before SetParam runs; idr_interval > 255
+	 * switches slice headers to 9-bit frame_num without updating SPS.
+	 */
 	if (!req.idr_interval)
 		req.idr_interval = 30;
-	if (req.idr_interval > 300)
-		req.idr_interval = 300;
+	if (req.idr_interval > 255)
+		req.idr_interval = 255;
 	if (req.pixel_format != VITA_VNZ_AVC_FMT_RAW_VNZ && !vnz->iftu)
 		return -ENODEV;
 
@@ -1244,6 +1266,7 @@ static long vnz_avcenc_open_ioctl(struct vnz_dec *dec, void __user *arg)
 		goto err;
 	}
 	avc->enc_created = true;
+	avc->stopped = false;
 
 	/* Copy SPS + PPS as Annex-B CSD if requested */
 	if (req.csd_buf && req.csd_size) {
@@ -1485,6 +1508,7 @@ static long vnz_avcenc_encode_ioctl(struct vnz_dec *dec, void __user *arg)
 		ret = ret ?: -EIO;
 		goto out;
 	}
+	avc->stopped = flush;
 
 	req.out_flags = 0;
 	req.num_nals = 0;

@@ -23,6 +23,21 @@
 	chosen {
 		bootargs = "earlyprintk console=tty0 console=ttyS0";
 	};
+
+	/* HDMI SPDIF audio only (no WM8962 codec on PlayStation TV) */
+	sound {
+		compatible = "simple-audio-card";
+		simple-audio-card,name = "vita";
+		simple-audio-card,aux-devs = <&hdmi_bridge>;
+
+		simple-audio-card,cpu {
+			sound-dai = <&audio 1>;
+		};
+
+		simple-audio-card,codec {
+			sound-dai = <&hdmi_bridge 1>;
+		};
+	};
 };
 
 &reserved_memory {
@@ -80,6 +95,7 @@
 		clocks = <&baseclk VITA_CLK_CEC>;
 		clock-names = "cec";
 		adi,dsi-lanes = <3>;
+		#sound-dai-cells = <1>;
 
 		ports {
 			#address-cells = <1>;
@@ -97,7 +113,12 @@
 };
 
 /* udcd leaves bus 2 alone on the PlayStation TV (udcd.skprx 0x810082a0).
- * Bus 0 feeds the rear USB-A port; bus 2 hosts the on-board USB Ethernet NIC. */
+ * Bus 0 feeds the rear USB-A port; bus 2 hosts the on-board RTL8152 USB Ethernet NIC.
+ * SceUsbServ drives GPIO1 port 3 high when bus 2 is in host mode. */
+&usb_phy {
+	bus2-enable-gpios = <&gpio1 3 GPIO_ACTIVE_HIGH>;
+};
+
 &udc2 {
 	status = "disabled";
 };

@@ -248,6 +248,73 @@ void psp2sgx_show_fdinfo(struct drm_printer *p, struct drm_file *file)
 				       DRM_GEM_OBJECT_ACTIVE, region[i]);
 }
 
+/*
+ * Per-client GPU/CDRAM accounting for Android's memtrack HAL:
+ *   pid gl_cdram_priv gl_cdram_shared gl_sys_priv gl_sys_shared
+ *       gfx_cdram_priv gfx_cdram_shared gfx_sys_priv gfx_sys_shared
+ * Exported/imported dma-bufs (gralloc/SurfaceFlinger/camera) map to GRAPHICS;
+ * private GPU buffers (textures, VBOs, shader/PDS heaps) map to GL.
+ */
+ssize_t psp2sgx_memtrack_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct psp2sgx_device *sgx = dev_get_drvdata(dev);
+	struct drm_device *drm = &sgx->drm;
+	struct drm_file *file;
+	ssize_t len = 0;
+
+	mutex_lock(&drm->filelist_mutex);
+	list_for_each_entry(file, &drm->filelist, lhead) {
+		u64 gl_cd_p = 0, gl_cd_s = 0, gl_sy_p = 0, gl_sy_s = 0;
+		u64 gx_cd_p = 0, gx_cd_s = 0, gx_sy_p = 0, gx_sy_s = 0;
+		struct drm_gem_object *obj;
+		struct pid *pid;
+		pid_t tgid;
+		int id;
+
+		rcu_read_lock();
+		pid = rcu_dereference(file->pid);
+		tgid = pid_vnr(pid);
+		rcu_read_unlock();
+		if (tgid <= 0)
+			continue;
+
+		spin_lock(&file->table_lock);
+		idr_for_each_entry(&file->object_idr, obj, id) {
+			bool cdram = psp2sgx_gem_is_cdram(obj);
+			bool shared = drm_gem_object_is_shared_for_memory_stats(obj);
+			bool gfx = obj->dma_buf != NULL;
+
+			if (gfx) {
+				if (cdram) {
+					if (shared) gx_cd_s += obj->size;
+					else        gx_cd_p += obj->size;
+				} else {
+					if (shared) gx_sy_s += obj->size;
+					else        gx_sy_p += obj->size;
+				}
+			} else {
+				if (cdram) {
+					if (shared) gl_cd_s += obj->size;
+					else        gl_cd_p += obj->size;
+				} else {
+					if (shared) gl_sy_s += obj->size;
+					else        gl_sy_p += obj->size;
+				}
+			}
+		}
+		spin_unlock(&file->table_lock);
+
+		if (len >= PAGE_SIZE - 128)
+			break;
+		len += sysfs_emit_at(buf, len,
+				     "%d %llu %llu %llu %llu %llu %llu %llu %llu\n",
+				     tgid, gl_cd_p, gl_cd_s, gl_sy_p, gl_sy_s,
+				     gx_cd_p, gx_cd_s, gx_sy_p, gx_sy_s);
+	}
+	mutex_unlock(&drm->filelist_mutex);
+	return len;
+}
+
 /* ---------------------------------------------------------------- ioctls */
 
 static struct drm_gem_object *create_shmem(struct psp2sgx_device *sgx,

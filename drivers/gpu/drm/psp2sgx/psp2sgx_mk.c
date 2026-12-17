@@ -986,6 +986,8 @@ static void put_code(void *dst, const u64 *code, u32 n)
 /* Code at window index index, low word first; before the job that runs it is published */
 void psp2sgx_mk_put_code(struct psp2sgx_device *sgx, u32 index, const u64 *code, u32 n)
 {
+	if (WARN_ON(index > SGX_MK_CODE_MAX || n > SGX_MK_CODE_MAX - index))
+		return;
 	put_code(sgx->mk.region + SGX_MK_CODE + index * 8, code, n);
 	wmb();
 }

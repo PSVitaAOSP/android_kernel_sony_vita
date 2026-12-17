@@ -68,11 +68,12 @@ MODULE_PARM_DESC(zero_cdram, "Zero CDRAM BOs on creation (default: false for per
 #define CDRAM_CLEAR_CHUNK	SZ_1M	/* mapped at a time to zero an object */
 /*
  * Top zone of CDRAM reserved for permanent GPU/display allocations (~16.25 MiB
- * SGX PB + ~3.5 MiB HDMI scanout) plus ~32 MiB of contiguous unfragmented room
- * for vita-vip (H.264 decoder DPB, 1 MiB aligned) and strict PSP2SGX_BO_CDRAM
- * DMA buffers. Regular GL BOs stay below this zone and spill cleanly to shmem.
+ * SGX PB + ~3.5 MiB HDMI scanout) plus ~56 MiB of contiguous unfragmented room
+ * for 1080p vita-vip (H.264 decoder DPB, 1 MiB aligned, ~28-36 MiB) alongside
+ * strict PSP2SGX_BO_CDRAM 1080p YUV420 output buffers (~18-21 MiB). Regular GL
+ * BOs stay in the lower 52 MiB and spill cleanly to shmem when full.
  */
-#define CDRAM_TOP_RESERVE	(52u << 20)
+#define CDRAM_TOP_RESERVE	(76u << 20)
 
 /* the device whose region psp2sgx_cdram_alloc() serves other drivers from */
 static struct psp2sgx_device *cdram_owner;

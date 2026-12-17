@@ -45,7 +45,7 @@
 #define PSP2SGX_CODE_FRAGMENT_BASE	0xe0800000u	/* USSE code base 1 */
 #define PSP2SGX_CODE_END		0xe1000000u
 
-#define PSP2SGX_JOB_TIMEOUT_MS		2000
+#define PSP2SGX_JOB_TIMEOUT_MS		5000
 #define PSP2SGX_MAX_REG_OPS		1024
 struct psp2sgx_vm;
 struct psp2sgx_job;

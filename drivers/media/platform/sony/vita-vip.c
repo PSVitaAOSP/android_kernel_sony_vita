@@ -852,8 +852,11 @@ static int vip_memory(struct vita_vip *vip, u32 size)
 	vip->ring_size = ring;
 	vip->frame_size = size;
 	ret = psp2sgx_cdram_alloc_aligned(vip->frame_size, VIP_FRAME_ALIGN, &vip->frame);
-	if (ret)
+	if (ret) {
+		dev_err(vip->dev, "frame CDRAM alloc %u KiB failed: %d\n",
+			vip->frame_size >> 10, ret);
 		return ret;
+	}
 	vip->frame_pa = vip->frame.start;
 	vip->frame_va = memremap(vip->frame_pa, vip->frame_size, MEMREMAP_WC);
 	if (!vip->frame_va)

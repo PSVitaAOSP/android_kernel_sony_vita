@@ -335,9 +335,18 @@ static void wait_3d_idle(struct job_build *b)
 {
 	unsigned int n;
 
+	/*
+	 * Core 0 runs the microkernel event program through its own PDS: if any
+	 * enabled PDS event latches during the run (e.g. overlapped TA/kick),
+	 * core 0's PDS clock reads busy (0x8880) until the run exits. Checking
+	 * ISP2 | TSP | PBE on core 0 avoids self-deadlocking while still
+	 * confirming the 3D pixel pipeline drained.
+	 */
 	for (n = 0; n < PSP2SGX_NUM_CORES; n++)
 		wait_reg(b, SGX_CORE_BANK(n) + SGX_CLKGATESTATUS,
-			 SGX_CLKGATESTATUS_3D_UNITS, 0, WAIT_OTHER);
+			 n ? SGX_CLKGATESTATUS_3D_UNITS :
+			     (SGX_CLKGATESTATUS_3D_UNITS & ~SGX_CLKGATESTATUS_PDS),
+			 0, WAIT_OTHER);
 }
 
 /*
@@ -721,7 +730,8 @@ static void mk_prefix(struct mk_build *m, struct psp2sgx_vm *vm, bool inval_tlb)
 
 	for (n = 0; n < PSP2SGX_NUM_CORES; n++)
 		mk_add(m, SGX_MK_OP_POLL, SGX_CORE_BANK(n) + SGX_CLKGATESTATUS,
-		       SGX_CLKGATESTATUS_PIPELINE, 0);
+		       n ? SGX_CLKGATESTATUS_PIPELINE :
+			   (SGX_CLKGATESTATUS_PIPELINE & ~SGX_CLKGATESTATUS_PDS), 0);
 	for (n = 0; vm && n < MK_BANKS; n++)
 		mk_add(m, SGX_MK_OP_SV_WRITE, mk_bank(n) + SGX_BIF_DIR_LIST_BASE(0), 0,
 		       vm->pd_dma);
@@ -1178,10 +1188,14 @@ static int mk_compile_shape(struct psp2sgx_device *sgx, struct psp2sgx_mk_shape 
 
 	for (;;) {
 		base = sgx->mk_code_used;
-		len = psp2sgx_mk_compile(sgx->mk_scratch,
-					 min(MK_SCRATCH, SGX_MK_CODE_MAX - base), base,
-					 &sgx->mk.rt, s->ops, s->nops, s->var,
-					 SGX_MK_STREAM_TA);
+		if (base >= SGX_MK_CODE_MAX) {
+			len = -ENOSPC;
+		} else {
+			len = psp2sgx_mk_compile(sgx->mk_scratch,
+						 min(MK_SCRATCH, SGX_MK_CODE_MAX - base), base,
+						 &sgx->mk.rt, s->ops, s->nops, s->var,
+						 SGX_MK_STREAM_TA);
+		}
 		if (len != -ENOSPC || flipped)
 			break;
 		len = mk_flip(sgx);

@@ -12,6 +12,7 @@ struct vita_iftu2;
 #define VITA_IFTU2_FMT_NV12	0x10000		/* luma, then Cb/Cr pairs */
 #define VITA_IFTU2_FMT_YCBCR420	0x20000		/* three planes */
 #define VITA_IFTU2_FMT_YCBCR422	0x200000	/* three planes */
+#define VITA_IFTU2_FMT_VNZ_AVC	0x80020000	/* Venezia H.264 encoder 2-plane YCbCr 4:2:0 */
 #define VITA_IFTU2_FMT_VIP	0x80140000	/* the VIP's frames: one address, its own layout */
 
 /*

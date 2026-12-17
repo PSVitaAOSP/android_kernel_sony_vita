@@ -913,6 +913,7 @@
 				     <GIC_SPI 55 IRQ_TYPE_LEVEL_HIGH>;
 			resets = <&reset 12>;
 			memory-region = <&venezia_image>;
+			sony,iftu2 = <&iftu2>;
 		};
 
 		/*

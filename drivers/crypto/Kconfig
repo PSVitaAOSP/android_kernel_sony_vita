@@ -831,4 +831,21 @@ source "drivers/crypto/starfive/Kconfig"
 source "drivers/crypto/inside-secure/eip93/Kconfig"
 source "drivers/crypto/ti/Kconfig"
 
+config CRYPTO_DEV_VITA_DMAC5
+	tristate "PlayStation Vita DMAC5 crypto and TRNG engine"
+	depends on ARCH_VITA || COMPILE_TEST
+	select CRYPTO_AES
+	select CRYPTO_ALGAPI
+	select CRYPTO_ENGINE
+	select CRYPTO_HASH
+	select CRYPTO_HMAC
+	select CRYPTO_SHA1
+	select CRYPTO_SHA256
+	select CRYPTO_SKCIPHER
+	select HW_RANDOM
+	help
+	  Support for the PlayStation Vita DMAC5 hardware cryptography and
+	  true random number generator (AES-ECB/CBC/CTR/OFB/CFB, SHA-1/224/256,
+	  HMAC-SHA-1/224/256, and /dev/hwrng).
+
 endif # CRYPTO_HW

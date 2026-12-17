@@ -764,6 +764,15 @@ source "drivers/dma/loongson/Kconfig"
 
 source "drivers/dma/stm32/Kconfig"
 
+config VITA_DMAC
+	tristate "PlayStation Vita DMAC0-3 memory copy/fill controller"
+	depends on ARCH_VITA || COMPILE_TEST
+	select DMA_ENGINE
+	select DMA_VIRTUAL_CHANNELS
+	help
+	  Support for the PlayStation Vita DMAC0-3 general-purpose memory
+	  copy and fill DMA controllers.
+
 # clients
 comment "DMA Clients"
 	depends on DMA_ENGINE

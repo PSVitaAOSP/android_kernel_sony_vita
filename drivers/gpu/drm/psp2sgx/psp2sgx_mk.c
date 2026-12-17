@@ -201,7 +201,9 @@ int psp2sgx_mk_runtime(u64 *code, u32 cap, u32 base,
 	sgx_usse_ba(a, SGX_USSE_P0, exit);
 
 	/*
-	 * Out of jobs: BUSY cleared and fenced, then both ENDs read again (the
+	 * Out of jobs: both streams are completely idle (no RESUME, no pending
+	 * work), so return USSE clock gating to automatic before clearing BUSY.
+	 * BUSY cleared and fenced, then both ENDs read again (the
 	 * CPU writes END, then reads BUSY: one of the two sees the other's write).
 	 * A job found then is the CPU's to kick, not this run's: the CPU may have
 	 * read BUSY 0 and kicked, and that kick's start stays pending until the
@@ -209,6 +211,8 @@ int psp2sgx_mk_runtime(u64 *code, u32 cap, u32 base,
 	 * idle cores would never end (DevKit vk12, vk41).  SW_EVENT has the CPU
 	 * kick for it under its lock (mk_irq) unless it did already.
 	 */
+	sgx_usse_limm(a, AL, R(9), SGX_CLKGATECTL2_AUTO);
+	sgx_usse_str(a, AL, SGX_CLKGATECTL2, R(9));
 	sgx_usse_st(a, AL, R(0), IMM(SGX_MK_BUSY), IMM(0));
 	sgx_usse_idf(a, 0);
 	sgx_usse_wdf(a, 0);
@@ -609,6 +613,21 @@ static bool ops_ok(const struct psp2sgx_mk_op *ops, u32 nops, const unsigned lon
 			if (!op->value)
 				return false;
 			break;
+		case SGX_MK_OP_WAIT_STATE:
+			if (op->reg >= SGX_MK_STATE_WORDS)
+				return false;
+			break;
+		case SGX_MK_OP_WRITE_RELOAD:
+			if (!reg_ok(op->reg) || !n || ops[n - 1].op != SGX_MK_OP_VALUE)
+				return false;
+			break;
+		case SGX_MK_OP_STORE_STATE:
+			if (op->reg >= SGX_MK_STATE_WORDS || op->value >= 0x80)
+				return false;
+			break;
+		case SGX_MK_OP_WAIT_TA_IDLE:
+		case SGX_MK_OP_WAIT_PAGES:
+			break;
 		default:
 			return false;
 		}
@@ -632,7 +651,9 @@ static void segment_start(struct mk_compiler *c, u32 n)
 
 static bool ends_segment(u8 op)
 {
-	return op == SGX_MK_OP_WAIT_EVENT || op == SGX_MK_OP_WAIT_TA || op == SGX_MK_OP_JUMP;
+	return op == SGX_MK_OP_WAIT_EVENT || op == SGX_MK_OP_WAIT_TA ||
+	       op == SGX_MK_OP_WAIT_STATE || op == SGX_MK_OP_WAIT_TA_IDLE ||
+	       op == SGX_MK_OP_WAIT_PAGES || op == SGX_MK_OP_JUMP;
 }
 
 u32 psp2sgx_mk_values(u32 *slot, const struct psp2sgx_mk_op *ops, u32 nops,
@@ -834,6 +855,8 @@ static int compile(struct mk_compiler *c, const struct psp2sgx_mk_runtime *rt,
 				break;
 			case SGX_MK_OP_COUNT:
 				count(a, op->reg);
+				sgx_usse_idf(a, 0);
+				sgx_usse_wdf(a, 0);
 				n++;
 				break;
 			case SGX_MK_OP_COPY_STALLED:
@@ -852,6 +875,25 @@ static int compile(struct mk_compiler *c, const struct psp2sgx_mk_runtime *rt,
 				emit_delay(a, op->value);
 				n++;
 				break;
+			case SGX_MK_OP_WRITE_RELOAD:
+				sgx_usse_ld(a, AL, R(10), R(0), IMM(SGX_MK_RELOAD), 0);
+				sgx_usse_ld(a, AL, R(11), R(DATA_REG), IMM(c->slot[n]), 0);
+				sgx_usse_ld(a, AL, R(12), R(DATA_REG), IMM(c->slot[n - 1]), 0);
+				sgx_usse_wdf(a, 0);
+				sgx_usse_test(a, AL, 0, SGX_USSE_TST_AND, SGX_USSE_NONZERO,
+					      R(10), R(10));
+				sgx_usse_bitop(a, SGX_USSE_P0, SGX_USSE_OR, R(11), R(12),
+					       IMM(0), 0);
+				sgx_usse_str(a, AL, op->reg, R(11));
+				var++;
+				n++;
+				break;
+			case SGX_MK_OP_STORE_STATE:
+				sgx_usse_st(a, AL, R(0), IMM(op->reg), IMM(op->value));
+				sgx_usse_idf(a, 0);
+				sgx_usse_wdf(a, 0);
+				n++;
+				break;
 			case SGX_MK_OP_DONE:
 				mark(a, n);
 				sgx_usse_idf(a, 0);
@@ -866,6 +908,65 @@ static int compile(struct mk_compiler *c, const struct psp2sgx_mk_runtime *rt,
 		}
 		if (n < nops && ops[n].op == SGX_MK_OP_JUMP) {
 			sgx_usse_ba_index(a, AL, c->code[n + ops[n].reg]);
+			n++;
+		} else if (n < nops && ops[n].op == SGX_MK_OP_WAIT_TA_IDLE) {
+			u32 here = sgx_usse_here(a), met;
+
+			c->code[n] = here;
+			sgx_usse_ld(a, AL, R(10), R(0), IMM(SGX_MK_TA_BUSY), 0);
+			sgx_usse_wdf(a, 0);
+			sgx_usse_test(a, AL, 0, SGX_USSE_TST_AND, SGX_USSE_NONZERO, R(10), R(10));
+			met = a->len;
+			sgx_usse_ba_index(a, SGX_USSE_NOT_P0, 0);
+			sgx_usse_limm(a, AL, R(9), here);
+			sgx_usse_st(a, AL, R(0), IMM(resume_word), R(9));
+			sgx_usse_ba_index(a, AL, rt->blocked[stream]);
+			patch(a, met, sgx_usse_here(a));
+			sgx_usse_st(a, AL, R(0), IMM(SGX_MK_PROGRESS), IMM(1));
+			n++;
+		} else if (n < nops && ops[n].op == SGX_MK_OP_WAIT_PAGES) {
+			const struct psp2sgx_mk_op *op = &ops[n];
+			u32 here = sgx_usse_here(a), met_early, met;
+
+			c->code[n] = here;
+			sgx_usse_ld(a, AL, R(10), R(0), IMM(SGX_MK_TA_SCENES), 0);
+			sgx_usse_ld(a, AL, R(11), R(0), IMM(SGX_MK_D3_KICKS), 0);
+			sgx_usse_ldr(a, R(12), SGX_DPM_PAGE_STATUS, 0);
+			sgx_usse_wdf(a, 0);
+			sgx_usse_test(a, AL, 0, SGX_USSE_TST_XOR, SGX_USSE_ZERO, R(10), R(11));
+			met_early = a->len;
+			sgx_usse_ba_index(a, SGX_USSE_P0, 0);
+			sgx_usse_bitop(a, AL, SGX_USSE_SHR, R(12), R(12), IMM(16), 0);
+			sgx_usse_limm(a, AL, R(14), op->value);
+			sub(a, R(15), R(14), R(12));
+			negative(a, R(15), R(13));
+			met = a->len;
+			sgx_usse_ba_index(a, SGX_USSE_NOT_P0, 0);
+			sgx_usse_limm(a, AL, R(9), here);
+			sgx_usse_st(a, AL, R(0), IMM(resume_word), R(9));
+			sgx_usse_ba_index(a, AL, rt->blocked[stream]);
+			patch(a, met_early, sgx_usse_here(a));
+			patch(a, met, sgx_usse_here(a));
+			sgx_usse_st(a, AL, R(0), IMM(SGX_MK_PROGRESS), IMM(1));
+			n++;
+		} else if (n < nops && ops[n].op == SGX_MK_OP_WAIT_STATE) {
+			const struct psp2sgx_mk_op *op = &ops[n];
+			u32 here = sgx_usse_here(a), met;
+
+			c->code[n] = here;
+			sgx_usse_ld(a, AL, R(10), R(0), IMM(op->reg), 0);
+			sgx_usse_ld(a, AL, R(11), R(DATA_REG), IMM(c->slot[n]), 0);
+			sgx_usse_wdf(a, 0);
+			sub(a, R(15), R(10), R(11));
+			negative(a, R(15), R(10));
+			met = a->len;
+			sgx_usse_ba_index(a, SGX_USSE_NOT_P0, 0);
+			sgx_usse_limm(a, AL, R(9), here);
+			sgx_usse_st(a, AL, R(0), IMM(resume_word), R(9));
+			sgx_usse_ba_index(a, AL, rt->blocked[stream]);
+			patch(a, met, sgx_usse_here(a));
+			sgx_usse_st(a, AL, R(0), IMM(SGX_MK_PROGRESS), IMM(1));
+			var++;
 			n++;
 		} else if (n < nops) {
 			/*

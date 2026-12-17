@@ -150,14 +150,16 @@ struct drm_psp2sgx_reg_op {
 #define PSP2SGX_MAX_TRANSFER_WORDS	256
 
 #define PSP2SGX_SUBMIT_BO_WRITE		(1 << 0)
+#define PSP2SGX_SUBMIT_BO_TA		(1 << 1)	/* read or written by the TA stage */
 
 struct drm_psp2sgx_submit_bo {
 	__u32 handle;
-	__u32 flags;		/* PSP2SGX_SUBMIT_BO_WRITE */
+	__u32 flags;		/* PSP2SGX_SUBMIT_BO_* */
 };
 
 #define PSP2SGX_SUBMIT_FENCE_FD_IN	(1 << 0)	/* wait on fence_fd first */
 #define PSP2SGX_SUBMIT_FENCE_FD_OUT	(1 << 1)	/* return a sync_file in fence_fd */
+#define PSP2SGX_SUBMIT_WAIT_3D		(1 << 2)	/* wait for prior 3D before TA */
 
 struct drm_psp2sgx_submit {
 	__u64 bos;		/* struct drm_psp2sgx_submit_bo[] */

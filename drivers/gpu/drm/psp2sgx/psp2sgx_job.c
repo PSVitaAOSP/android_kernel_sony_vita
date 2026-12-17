@@ -77,7 +77,11 @@ struct psp2sgx_job {
 	} variants[PSP2SGX_VARIANTS];
 	u32 nr_variants;
 	bool transfer;			/* PSP2SGX_JOB_TRANSFER: no TA, no 3D */
+	bool has_in_fence;
+	bool ta_wait_3d;		/* TA reads/writes a BO with an unsignaled prior writer */
 	u32 seqno;
+	u32 trace_idx;
+	ktime_t submitted;		/* when ioctl_submit accepted it */
 	ktime_t started;		/* when run_job took it */
 	struct dma_fence *done;		/* the hardware fence */
 	/* the steps as microkernel operations */
@@ -1459,6 +1463,8 @@ static bool mk_kick_locked(struct psp2sgx_device *sgx, bool ta_wakeup)
 	if (idle) {
 		WRITE_ONCE(st[SGX_MK_BUSY], 1);
 		wmb();
+	} else {
+		sgx->mk_ta_wakes++;
 	}
 	psp2sgx_mk_kick(sgx);
 	return true;
@@ -1651,6 +1657,13 @@ static bool mk_irq_hard(struct psp2sgx_device *sgx)
 				sgx->job_time.sum_us += us;
 				sgx->job_time.max_us = max(sgx->job_time.max_us, us);
 			}
+			{
+				struct psp2sgx_trace_entry *te =
+					&sgx->trace[job->trace_idx & (PSP2SGX_TRACE_SIZE - 1)];
+
+				if (te->mk_count == job->mk_count)
+					te->done_kt = ktime_get();
+			}
 			dma_fence_signal_locked(job->done);
 			list_del_init(&job->mk_link);
 			last = job;
@@ -1729,8 +1742,25 @@ static int mk_publish(struct psp2sgx_job *job, struct dma_fence *fence)
 	bool can_split = overlap && sgx->pb.loaded && !job->transfer &&
 			 !vm_changed && !inval_tlb && job->mk_ta_ops && job->mk_3d_ops;
 	bool first, load = false;
+	u32 prev_3d_done = READ_ONCE(st[SGX_MK_3D_DONE]);
+	u32 in_flight = sgx->mk_end - prev_3d_done;
+	bool was_busy = READ_ONCE(st[SGX_MK_BUSY]) != 0;
 	unsigned long flags;
 	int err;
+
+	if (can_split) {
+		sgx->mk_split++;
+		if (in_flight)
+			sgx->mk_split_busy++;
+	} else if (job->transfer) {
+		sgx->mk_ser_xfer++;
+	} else if (vm_changed) {
+		sgx->mk_ser_vm++;
+	} else if (inval_tlb) {
+		sgx->mk_ser_tlb++;
+	} else {
+		sgx->mk_ser_other++;
+	}
 
 	if (sgx->mk_nshapes + 2 > MK_SHAPES_MAX)
 		mk_shapes_free(sgx);
@@ -1739,12 +1769,12 @@ static int mk_publish(struct psp2sgx_job *job, struct dma_fence *fence)
 		struct psp2sgx_mk_shape *s_ta, *s_3d;
 		bool compile_ta = false, compile_3d = false;
 		u32 seq = sgx->mk_end + 1;
-		u32 slot_va = sgx->pb.slot_va + (seq & 1) * 512;
+		u32 slot_va = sgx->pb.slot_va + (seq & 3) * 512;
 		u32 page_budget = sgx->pb.pds_threshold > 1024 ? sgx->pb.pds_threshold - 1024 : 0;
+		u32 wait_3d = job->ta_wait_3d ? (seq - 1) : (seq >= 3 ? seq - 3 : 0);
 
 		/* 1. Assemble & compile TA-stream list (overlaps prior 3D) */
-		mk_add(&m, SGX_MK_OP_WAIT_STATE, SGX_MK_3D_DONE, 0,
-		       seq >= 2 ? seq - 2 : 0);
+		mk_add(&m, SGX_MK_OP_WAIT_STATE, SGX_MK_3D_DONE, 0, wait_3d);
 		mk_add(&m, SGX_MK_OP_WAIT_PAGES, 0, 0, page_budget);
 		mk_add(&m, SGX_MK_OP_STORE_STATE, SGX_MK_TA_BUSY, 0, 1);
 		mk_ta_prefix(&m);
@@ -1838,6 +1868,26 @@ static int mk_publish(struct psp2sgx_job *job, struct dma_fence *fence)
 		job->mk_count = ++sgx->mk_end;
 		sgx->mk_end3++;
 		job->started = ktime_get();
+		{
+			u32 tidx = sgx->trace_head++;
+			struct psp2sgx_trace_entry *te = &sgx->trace[tidx & (PSP2SGX_TRACE_SIZE - 1)];
+
+			job->trace_idx = tidx;
+			te->seqno = job->seqno;
+			te->mk_count = job->mk_count;
+			te->vm_tag = (u32)(uintptr_t)vm & 0xffffu;
+			te->tlb_gen = tlb_gen;
+			te->nr_bos = (u16)job->nr_bos;
+			te->nr_steps = (u16)job->nr_steps;
+			te->in_flight = (u8)min(in_flight, 255u);
+			te->flags = (1u << 3) | (was_busy ? (1u << 4) : 0) |
+				    (job->ta_wait_3d ? (1u << 5) : 0) |
+				    (job->has_in_fence ? (1u << 7) : 0);
+			memcpy(te->comm, job->comm, sizeof(te->comm));
+			te->sub_kt = job->submitted;
+			te->pub_kt = job->started;
+			te->done_kt = 0;
+		}
 		first = list_empty(&sgx->mk_jobs);
 		list_add_tail(&job->mk_link, &sgx->mk_jobs);
 		if (first)
@@ -1845,7 +1895,8 @@ static int mk_publish(struct psp2sgx_job *job, struct dma_fence *fence)
 		wmb();
 		WRITE_ONCE(st[SGX_MK_END3], sgx->mk_end3);
 		WRITE_ONCE(st[SGX_MK_END], sgx->mk_end);
-		mk_kick_locked(sgx, true);
+		if (mk_kick_locked(sgx, true) && was_busy)
+			sgx->trace[job->trace_idx & (PSP2SGX_TRACE_SIZE - 1)].flags |= (1u << 6);
 		spin_unlock_irqrestore(&sgx->fence_lock, flags);
 		return 0;
 	}
@@ -1922,6 +1973,29 @@ static int mk_publish(struct psp2sgx_job *job, struct dma_fence *fence)
 		}
 		job->mk_count = ++sgx->mk_end;
 		job->started = ktime_get();
+		{
+			u32 tidx = sgx->trace_head++;
+			struct psp2sgx_trace_entry *te = &sgx->trace[tidx & (PSP2SGX_TRACE_SIZE - 1)];
+
+			job->trace_idx = tidx;
+			te->seqno = job->seqno;
+			te->mk_count = job->mk_count;
+			te->vm_tag = (u32)(uintptr_t)vm & 0xffffu;
+			te->tlb_gen = tlb_gen;
+			te->nr_bos = (u16)job->nr_bos;
+			te->nr_steps = (u16)job->nr_steps;
+			te->in_flight = (u8)min(in_flight, 255u);
+			te->flags = (job->transfer ? 1u : 0) |
+				    (vm_changed ? (1u << 1) : 0) |
+				    (inval_tlb ? (1u << 2) : 0) |
+				    (was_busy ? (1u << 4) : 0) |
+				    (in_flight ? (1u << 5) : 0) |
+				    (job->has_in_fence ? (1u << 7) : 0);
+			memcpy(te->comm, job->comm, sizeof(te->comm));
+			te->sub_kt = job->submitted;
+			te->pub_kt = job->started;
+			te->done_kt = 0;
+		}
 		first = list_empty(&sgx->mk_jobs);
 		list_add_tail(&job->mk_link, &sgx->mk_jobs);
 		if (first)
@@ -2195,18 +2269,78 @@ static int busy_show(struct seq_file *m, void *data)
 	struct psp2sgx_device *sgx = to_psp2sgx(entry->dev);
 
 	/* tools read the fields up to hz in this order (gpucounters, gpubench) */
-	seq_printf(m, "jobs %u ta %u 3d %u either %u hz %lu partial renders %u late runs %u kicks %u\n",
+	seq_printf(m, "jobs %u ta %u 3d %u either %u hz %lu partial renders %u late runs %u kicks %u split %u busy %u wakes %u ser_vm %u ser_tlb %u ser_xfer %u ser_oth %u\n",
 		   READ_ONCE(sgx->mk.state[SGX_MK_DONE]),
 		   sgx_read(sgx, SGX_MASTER_CORE + SGX_EMU_TA_CYCLE),
 		   sgx_read(sgx, SGX_MASTER_CORE + SGX_EMU_3D_CYCLE),
 		   sgx_read(sgx, SGX_MASTER_CORE + SGX_EMU_TA_OR_3D_CYCLE),
 		   clk_get_rate(sgx->clk), READ_ONCE(sgx->mk.state[SGX_MK_PARTIALS]),
-		   READ_ONCE(sgx->mk.state[SGX_MK_LATE]), READ_ONCE(sgx->mk_late_kicks));
+		   READ_ONCE(sgx->mk.state[SGX_MK_LATE]), READ_ONCE(sgx->mk_late_kicks),
+		   READ_ONCE(sgx->mk_split), READ_ONCE(sgx->mk_split_busy),
+		   READ_ONCE(sgx->mk_ta_wakes), READ_ONCE(sgx->mk_ser_vm),
+		   READ_ONCE(sgx->mk_ser_tlb), READ_ONCE(sgx->mk_ser_xfer),
+		   READ_ONCE(sgx->mk_ser_other));
+	return 0;
+}
+
+static int trace_show(struct seq_file *m, void *data)
+{
+	struct drm_debugfs_entry *entry = m->private;
+	struct psp2sgx_device *sgx = to_psp2sgx(entry->dev);
+	struct psp2sgx_trace_entry *snap;
+	unsigned long flags;
+	u32 head, count, i;
+	ktime_t base = 0;
+
+	snap = kmalloc_array(PSP2SGX_TRACE_SIZE, sizeof(*snap), GFP_KERNEL);
+	if (!snap)
+		return -ENOMEM;
+	spin_lock_irqsave(&sgx->fence_lock, flags);
+	head = sgx->trace_head;
+	count = min(head, PSP2SGX_TRACE_SIZE);
+	for (i = 0; i < count; i++)
+		snap[i] = sgx->trace[(head - count + i) & (PSP2SGX_TRACE_SIZE - 1)];
+	spin_unlock_irqrestore(&sgx->fence_lock, flags);
+
+	if (count)
+		base = snap[0].sub_kt;
+	seq_puts(m, "seq  mk   vm   tlb  bos stp flt flags  sub_ms   pub_ms  done_ms  q_us  run_us comm\n");
+	for (i = 0; i < count; i++) {
+		const struct psp2sgx_trace_entry *e = &snap[i];
+		s64 sub_us = ktime_us_delta(e->sub_kt, base);
+		s64 pub_us = ktime_us_delta(e->pub_kt, base);
+		s64 done_us = e->done_kt ? ktime_us_delta(e->done_kt, base) : -1;
+		s64 q_us = ktime_us_delta(e->pub_kt, e->sub_kt);
+		s64 run_us = e->done_kt ? ktime_us_delta(e->done_kt, e->pub_kt) : -1;
+		s32 sub_rem, pub_rem, done_rem = 0;
+		s64 sub_ms = div_s64_rem(sub_us, 1000, &sub_rem);
+		s64 pub_ms = div_s64_rem(pub_us, 1000, &pub_rem);
+		s64 done_ms = done_us >= 0 ? div_s64_rem(done_us, 1000, &done_rem) : -1;
+		u8 f = e->flags;
+
+		seq_printf(m, "%4u %4u %04x %4u %3u %3u %3u %c%c%c%c%c%c%c%c %7lld.%01d %7lld.%01d %7lld.%01d %5lld %7lld %s\n",
+			   e->seqno, e->mk_count, e->vm_tag, e->tlb_gen, e->nr_bos, e->nr_steps,
+			   e->in_flight,
+			   (f & (1u << 3)) ? 'S' : '-',
+			   (f & (1u << 0)) ? 'X' : '-',
+			   (f & (1u << 1)) ? 'V' : '-',
+			   (f & (1u << 2)) ? 'T' : '-',
+			   (f & (1u << 4)) ? 'B' : '-',
+			   (f & (1u << 6)) ? 'W' : '-',
+			   (f & (1u << 7)) ? 'F' : '-',
+			   ((f & (1u << 3)) && (f & (1u << 5))) ? 'H' : '-',
+			   sub_ms, abs(sub_rem) / 100,
+			   pub_ms, abs(pub_rem) / 100,
+			   done_ms, abs(done_rem) / 100,
+			   q_us, run_us, e->comm);
+	}
+	kfree(snap);
 	return 0;
 }
 
 static const struct drm_debugfs_info job_debugfs[] = {
 	{ "busy", busy_show },
+	{ "trace", trace_show },
 };
 
 /*
@@ -2371,7 +2505,7 @@ static int lookup_bos(struct drm_file *file, struct psp2sgx_job *job,
 		struct drm_gem_object *obj;
 		u32 va;
 
-		if (sbos[i].flags & ~PSP2SGX_SUBMIT_BO_WRITE) {
+		if (sbos[i].flags & ~(PSP2SGX_SUBMIT_BO_WRITE | PSP2SGX_SUBMIT_BO_TA)) {
 			err = -EINVAL;
 			goto err;
 		}
@@ -2414,7 +2548,8 @@ int psp2sgx_ioctl_submit(struct drm_device *drm, void *data,
 	void *cmds;
 
 	if (args->pad ||
-	    args->flags & ~(PSP2SGX_SUBMIT_FENCE_FD_IN | PSP2SGX_SUBMIT_FENCE_FD_OUT))
+	    args->flags & ~(PSP2SGX_SUBMIT_FENCE_FD_IN | PSP2SGX_SUBMIT_FENCE_FD_OUT |
+			    PSP2SGX_SUBMIT_WAIT_3D))
 		return -EINVAL;
 	if (args->type == PSP2SGX_JOB_TRANSFER) {
 		if (!args->nr_cmds || args->nr_cmds > PSP2SGX_MAX_TRANSFER_WORDS)
@@ -2441,6 +2576,9 @@ int psp2sgx_ioctl_submit(struct drm_device *drm, void *data,
 	job->vm = psp2sgx_vm_get(pf->vm);
 	job->pid = get_task_pid(current, PIDTYPE_TGID);
 	get_task_comm(job->comm, current->group_leader);
+	job->submitted = ktime_get();
+	job->has_in_fence = (args->flags & PSP2SGX_SUBMIT_FENCE_FD_IN) != 0;
+	job->ta_wait_3d = (args->flags & PSP2SGX_SUBMIT_WAIT_3D) != 0;
 
 	INIT_LIST_HEAD(&job->mk_link);
 	mutex_lock(&sgx->build_lock);
@@ -2503,6 +2641,9 @@ int psp2sgx_ioctl_submit(struct drm_device *drm, void *data,
 			goto err_exec;
 	}
 	for (i = 0; i < job->nr_bos; i++) {
+		if ((sbos[i].flags & PSP2SGX_SUBMIT_BO_TA) &&
+		    !dma_resv_test_signaled(job->bos[i]->resv, DMA_RESV_USAGE_WRITE))
+			job->ta_wait_3d = true;
 		err = drm_sched_job_add_implicit_dependencies(&job->base, job->bos[i],
 							      sbos[i].flags & PSP2SGX_SUBMIT_BO_WRITE);
 		if (err)

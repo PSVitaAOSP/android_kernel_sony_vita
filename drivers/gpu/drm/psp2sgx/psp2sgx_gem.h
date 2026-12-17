@@ -90,7 +90,7 @@ int psp2sgx_ioctl_bo_wait(struct drm_device *drm, void *data,
 /* psp2sgx_cdram.c */
 int psp2sgx_cdram_init(struct psp2sgx_device *sgx);
 struct drm_gem_object *psp2sgx_cdram_create(struct psp2sgx_device *sgx,
-					    size_t size);
+					    size_t size, bool strict);
 bool psp2sgx_cdram_is_dmabuf(struct drm_device *drm, struct dma_buf *dma_buf);
 void psp2sgx_cdram_debugfs_init(struct psp2sgx_device *sgx);
 

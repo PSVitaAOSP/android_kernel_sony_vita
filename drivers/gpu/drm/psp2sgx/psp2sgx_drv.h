@@ -105,10 +105,12 @@ struct psp2sgx_device {
 	int irq;
 	struct clk *clk;		/* the core clock (BaseClk's, read-only) */
 	struct psp2sgx_vm *current_vm;	/* the GPU's page directory, referenced */
+	u32 current_tlb_gen;		/* vm->tlb_gen at last BIF TLB invalidation */
 	/* the last job the microkernel counted done (fence_lock): a stop's wait on the
 	 * primitive pipeline may be that job's, whatever process owns it */
 	struct {
 		struct psp2sgx_vm *vm;	/* referenced */
+		struct psp2sgx_vm *drop; /* old vm deferred to IRQ thread for put */
 		u32 seqno;
 		pid_t pid;
 		char comm[TASK_COMM_LEN];
@@ -202,6 +204,7 @@ struct psp2sgx_vm {
 	dma_addr_t pd_dma;
 	u32 *pt[SGX_MMU_ENTRIES];
 	dma_addr_t pt_dma[SGX_MMU_ENTRIES];
+	atomic_t tlb_gen;		/* bumped on map/unmap to skip redundant BIF TLB inval */
 	bool lost;			/* a job of it stopped the GPU: the rest are cancelled (hw_lock) */
 };
 
@@ -280,6 +283,7 @@ bool psp2sgx_vm_node_at(struct psp2sgx_vm *vm, u32 va, u32 *start, u32 *size);
 int psp2sgx_pb_link(struct psp2sgx_device *sgx);
 int psp2sgx_sched_init(struct psp2sgx_device *sgx);
 void psp2sgx_sched_fini(struct psp2sgx_device *sgx);
+bool psp2sgx_job_irq_hard(struct psp2sgx_device *sgx);
 void psp2sgx_job_irq(struct psp2sgx_device *sgx);
 int psp2sgx_ioctl_submit(struct drm_device *drm, void *data,
 			 struct drm_file *file);

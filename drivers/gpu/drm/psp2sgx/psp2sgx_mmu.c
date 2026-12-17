@@ -45,6 +45,7 @@ struct psp2sgx_vm *psp2sgx_vm_create(struct psp2sgx_device *sgx)
 		return ERR_PTR(-ENOMEM);
 	vm->sgx = sgx;
 	kref_init(&vm->ref);
+	atomic_set(&vm->tlb_gen, 1);
 	mutex_init(&vm->lock);
 	vm->pd = table_alloc(sgx, &vm->pd_dma);
 	if (!vm->pd) {
@@ -121,6 +122,7 @@ int psp2sgx_vm_map_sgt(struct psp2sgx_vm *vm, u32 va, struct sg_table *sgt,
 		at += SGX_MMU_PAGE_SIZE;
 	}
 	wmb();
+	atomic_inc(&vm->tlb_gen);
 	return at >= end ? 0 : -EINVAL;
 }
 
@@ -145,6 +147,7 @@ int psp2sgx_vm_map_contig(struct psp2sgx_vm *vm, u32 va, phys_addr_t pa,
 	}
 	/* the PTEs out of the write buffer before a job walks them */
 	wmb();
+	atomic_inc(&vm->tlb_gen);
 	return 0;
 }
 
@@ -159,6 +162,7 @@ void psp2sgx_vm_unmap(struct psp2sgx_vm *vm, u32 va, size_t size)
 			*pte = 0;
 	}
 	wmb();
+	atomic_inc(&vm->tlb_gen);
 }
 
 u32 psp2sgx_vm_pte_read(struct psp2sgx_vm *vm, u32 va)

@@ -68,14 +68,53 @@
 	status = "okay";
 };
 
+&ehci0 {
+	status = "okay";
+};
+
+&ohci0 {
+	status = "okay";
+};
+
 /* WM1803E: Wolfson's WM8962 with Sony's customer ID (R1 bits 15:12) [codec.skprx] */
 &i2c0 {
+	cam_back: camera-sensor@3a {
+		compatible = "ovti,ov7735";
+		reg = <0x3a>;
+	};
+
 	codec: audio-codec@1a {
 		compatible = "wlf,wm8962";
 		reg = <0x1a>;
 		#sound-dai-cells = <0>;
 		/* SceCodec's detection: MICDET_THR 5, MICDET_ENA, MICBIAS_LVL (the driver reads mic-cfg) */
 		mic-cfg = <0x5201>;
+	};
+};
+
+&i2c1 {
+	cam_front: camera-sensor@3a {
+		compatible = "ovti,ov7735";
+		reg = <0x3a>;
+	};
+};
+
+/* Retail PCH-1000: camera n is on port n (front=0 on i2c1/GPIO0 10, back=1 on i2c0/GPIO0 11) */
+&camera {
+	status = "okay";
+
+	port@0 {
+		reg = <0>;
+		sony,camera = <0>;
+		sony,sensor = <&cam_front>;
+		powerdown-gpios = <&gpio0 10 GPIO_ACTIVE_HIGH>;
+	};
+
+	port@1 {
+		reg = <1>;
+		sony,camera = <1>;
+		sony,sensor = <&cam_back>;
+		powerdown-gpios = <&gpio0 11 GPIO_ACTIVE_HIGH>;
 	};
 };
 

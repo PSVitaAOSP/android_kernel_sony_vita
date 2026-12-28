@@ -755,11 +755,13 @@
 
 					/*
 					 * VDD feeds IFTU, DMAC, internal and camera buses.
-					 * Second Loader sends bus selector 6 to Vid +0xA4.
-					 * No min/max constraints until DevKit +0xA4 is verified.
+					 * Second Loader sends bus selector 6 to Vid +0xA4
+					 * (verified on DevKit: 0x1e = 1080 mV).
 					 */
 					vdd: vdd {
 						regulator-name = "vdd";
+						regulator-min-microvolt = <800000>;
+						regulator-max-microvolt = <1200000>;
 						regulator-always-on;
 						nvmem-cells = <&vid_vdd_boot>;
 						nvmem-cell-names = "boot-vid";

@@ -1889,6 +1889,8 @@ static void vip_dec_work(struct work_struct *work)
 	case VIP_DEC_RUNNING:
 	case VIP_DEC_ENDING:
 		ret = vip_dec_collect(ctx);
+		if (!ret && ctx->state == VIP_DEC_RUNNING)
+			ret = vip_dec_feed(ctx);
 		while (!ret && (ret = vip_dec_picture(ctx, vip_dec_ended(ctx))) > 0)
 			ret = vip_dec_collect(ctx);
 		if (!ret && ctx->state == VIP_DEC_RUNNING)

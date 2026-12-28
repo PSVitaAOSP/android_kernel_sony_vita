@@ -165,6 +165,7 @@ struct vita_vip {
 	int irq;
 	void *block;
 	phys_addr_t block_pa;
+	const struct firmware *fw;
 	bool on;
 	struct mutex lock;
 
@@ -297,25 +298,29 @@ static int vip_on(struct vita_vip *vip)
 		{ 0x13c, 0x22 }, { 0x148, 0x108080 }, { 0x14c, 1 }, { 0x154, 0 }, { 0x158, 0 },
 		{ 0x33c, 0x22 }, { 0x348, 0x108080 }, { 0x34c, 1 }, { 0x354, 0 }, { 0x358, 0 },
 	};
-	const struct firmware *fw;
 	u32 s0, s1, i;
 	int ret;
 
-	ret = request_firmware(&fw, VIP_FIRMWARE, vip->dev);
-	if (ret) {
-		dev_err(vip->dev, "no %s (vipimg.skprx's segment, ARM order): %d\n",
-			VIP_FIRMWARE, ret);
-		return ret;
-	}
-	if (fw->size > VIP_IMAGE_MAX || fw->size & 7) {
-		dev_err(vip->dev, "%s: %zu bytes, not a vipimg segment\n", VIP_FIRMWARE, fw->size);
-		release_firmware(fw);
-		return -EINVAL;
+	if (!vip->fw) {
+		const struct firmware *fw;
+
+		ret = request_firmware(&fw, VIP_FIRMWARE, vip->dev);
+		if (ret) {
+			dev_err(vip->dev, "no %s (vipimg.skprx's segment, ARM order): %d\n",
+				VIP_FIRMWARE, ret);
+			return ret;
+		}
+		if (fw->size > VIP_IMAGE_MAX || fw->size & 7) {
+			dev_err(vip->dev, "%s: %zu bytes, not a vipimg segment\n",
+				VIP_FIRMWARE, fw->size);
+			release_firmware(fw);
+			return -EINVAL;
+		}
+		vip->fw = fw;
 	}
 	reset_control_assert(vip->reset);
 	memset(vip->block, 0, VIP_BLOCK_SIZE);
-	memcpy(vip->block, fw->data, fw->size);
-	release_firmware(fw);
+	memcpy(vip->block, vip->fw->data, vip->fw->size);
 	/* the media bus: the boot loader's power change leaves it down */
 	ret = vita_media_bus_start(vip->dev);
 	if (ret)
@@ -873,7 +878,7 @@ static int vip_memory(struct vita_vip *vip, u32 size)
  */
 static int vip_stream_start(struct vita_vip *vip)
 {
-	u32 len;
+	u32 len, work, ring, aligned;
 	int ret;
 
 	if (vip->on)
@@ -882,9 +887,17 @@ static int vip_stream_start(struct vita_vip *vip)
 	if (ret)
 		return ret;
 	ret = vip_query(vip, vip->width, vip->height, vip->refs, &len);
-	vip_off(vip);
-	if (ret)
+	if (ret) {
+		vip_off(vip);
 		return ret;
+	}
+	aligned = ALIGN(len, VIP_FRAME_GRAIN);
+	if (vip->frame_va && !vip_sizes(vip, &work, &ring) &&
+	    vip->frame_size == aligned && vip->work_size == work && vip->ring_size == ring) {
+		/* Frame/work/ring memory already allocated and P2 windows programmed in vip_on */
+		goto open_stream;
+	}
+	vip_off(vip);
 	ret = vip_memory(vip, len);
 	if (ret)
 		return ret;
@@ -898,6 +911,7 @@ static int vip_stream_start(struct vita_vip *vip)
 		dev_err(vip->dev, "frame memory: %#x needed, %#x given\n", len, vip->frame_size);
 		return -EINVAL;
 	}
+open_stream:
 	ret = vip_stream_open(vip);
 	if (ret)
 		return ret;
@@ -2406,6 +2420,7 @@ static void vita_vip_remove(struct platform_device *pdev)
 	if (vip->on)
 		vip_off(vip);
 	vip_memory_free(vip);
+	release_firmware(vip->fw);
 }
 
 static int vita_vip_suspend(struct device *dev)

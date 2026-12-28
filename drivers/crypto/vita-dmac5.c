@@ -112,6 +112,7 @@ struct vita_dmac5 {
 	struct hwrng rng;
 	struct dmac5_dma_area *dma;
 	dma_addr_t dma_pa;
+	bool suspended;
 };
 
 static struct vita_dmac5 *vita_dmac5_dev;
@@ -220,6 +221,9 @@ static int dmac5_rng_read(struct hwrng *rng, void *buf, size_t max, bool wait)
 	struct vita_dmac5 *d = container_of(rng, struct vita_dmac5, rng);
 	u8 *p = buf;
 	size_t n = 0;
+
+	if (READ_ONCE(d->suspended))
+		return 0;
 
 	while (n + 4 <= max) {
 		u32 v = readl(d->regs + DMAC5_TRNG_VAL);
@@ -967,8 +971,12 @@ static void vita_dmac5_remove(struct platform_device *pdev)
 static int vita_dmac5_suspend(struct device *dev)
 {
 	struct vita_dmac5 *d = dev_get_drvdata(dev);
+	int ret;
 
-	return crypto_engine_stop(d->engine);
+	ret = crypto_engine_stop(d->engine);
+	if (!ret)
+		WRITE_ONCE(d->suspended, true);
+	return ret;
 }
 
 static int vita_dmac5_resume(struct device *dev)
@@ -977,6 +985,7 @@ static int vita_dmac5_resume(struct device *dev)
 
 	dmac5_set_clock(d);
 	writel(3, d->regs + DMAC5_INTR_STATUS);
+	WRITE_ONCE(d->suspended, false);
 	return crypto_engine_start(d->engine);
 }
 

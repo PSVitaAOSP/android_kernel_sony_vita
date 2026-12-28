@@ -76,6 +76,7 @@ struct vita_dmac_chan {
 	void __iomem *regs;
 	int irq;
 	struct vita_dmac_desc *active;
+	bool suspended;
 };
 
 struct vita_dmac {
@@ -107,8 +108,14 @@ static void vita_dmac_desc_free(struct virt_dma_desc *vd)
 
 static void vita_dmac_start_next(struct vita_dmac_chan *ch)
 {
-	struct virt_dma_desc *vd = vchan_next_desc(&ch->vc);
+	struct virt_dma_desc *vd;
 	struct vita_dmac_desc *d;
+
+	if (ch->suspended) {
+		ch->active = NULL;
+		return;
+	}
+	vd = vchan_next_desc(&ch->vc);
 
 	if (!vd) {
 		ch->active = NULL;
@@ -430,10 +437,16 @@ static int vita_dmac_suspend(struct device *dev)
 
 	for (i = 0; i < VITA_DMAC_CHANS; i++) {
 		struct vita_dmac_chan *ch = &dmac->chans[i];
+		unsigned long flags;
 		u32 stat;
 
+		spin_lock_irqsave(&ch->vc.lock, flags);
+		ch->suspended = true;
+		spin_unlock_irqrestore(&ch->vc.lock, flags);
+
 		readl_poll_timeout(ch->regs + DMAC_STAT, stat,
-				   !(stat & DMAC_STAT_BUSY), 10, 50000);
+				   !READ_ONCE(ch->active) && !(stat & DMAC_STAT_BUSY),
+				   10, 50000);
 		synchronize_irq(ch->irq);
 		vchan_synchronize(&ch->vc);
 	}
@@ -445,8 +458,17 @@ static int vita_dmac_resume(struct device *dev)
 	struct vita_dmac *dmac = dev_get_drvdata(dev);
 	int i;
 
-	for (i = 0; i < VITA_DMAC_CHANS; i++)
-		writel(3, dmac->chans[i].regs + DMAC_INTR_STATUS);
+	for (i = 0; i < VITA_DMAC_CHANS; i++) {
+		struct vita_dmac_chan *ch = &dmac->chans[i];
+		unsigned long flags;
+
+		writel(3, ch->regs + DMAC_INTR_STATUS);
+		spin_lock_irqsave(&ch->vc.lock, flags);
+		ch->suspended = false;
+		if (!ch->active)
+			vita_dmac_start_next(ch);
+		spin_unlock_irqrestore(&ch->vc.lock, flags);
+	}
 	return 0;
 }
 

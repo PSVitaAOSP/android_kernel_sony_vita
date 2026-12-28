@@ -148,10 +148,14 @@ static int vita_usb_phy_power_on(struct phy *phy)
 {
 	struct vita_usb_phy_port *p = phy_get_drvdata(phy);
 	struct vita_usb_phy_ctrl *c = p->ctrl;
+	unsigned long flags;
 	int ret = vita_usb_phy_hw_on(c, p->bus);
 
-	if (!ret)
+	if (!ret) {
+		spin_lock_irqsave(&c->lock, flags);
 		c->powered_mask |= BIT(p->bus);
+		spin_unlock_irqrestore(&c->lock, flags);
+	}
 	return ret;
 }
 
@@ -159,8 +163,11 @@ static int vita_usb_phy_power_off(struct phy *phy)
 {
 	struct vita_usb_phy_port *p = phy_get_drvdata(phy);
 	struct vita_usb_phy_ctrl *c = p->ctrl;
+	unsigned long flags;
 
+	spin_lock_irqsave(&c->lock, flags);
 	c->powered_mask &= ~BIT(p->bus);
+	spin_unlock_irqrestore(&c->lock, flags);
 	vita_usb_phy_hw_off(c, p->bus);
 	return 0;
 }
@@ -216,9 +223,12 @@ static int vita_usb_phy_probe(struct platform_device *pdev)
 		if (!sdev)
 			return -EPROBE_DEFER;
 		c->syscon = dev_get_drvdata(sdev);
-		put_device(sdev);
-		if (!c->syscon)
+		if (!c->syscon) {
+			put_device(sdev);
 			return -EPROBE_DEFER;
+		}
+		device_link_add(dev, sdev, DL_FLAG_STATELESS);
+		put_device(sdev);
 	}
 
 	c->bus2_en = devm_gpiod_get_optional(dev, "bus2-enable", GPIOD_OUT_LOW);
@@ -241,10 +251,16 @@ static int vita_usb_phy_probe(struct platform_device *pdev)
 static int vita_usb_phy_suspend(struct device *dev)
 {
 	struct vita_usb_phy_ctrl *c = dev_get_drvdata(dev);
+	unsigned long flags;
+	u32 mask;
 	unsigned int b;
 
+	spin_lock_irqsave(&c->lock, flags);
+	mask = c->powered_mask;
+	spin_unlock_irqrestore(&c->lock, flags);
+
 	for (b = 0; b < VITA_USB_BUSES; b++) {
-		if (c->powered_mask & BIT(b))
+		if (mask & BIT(b))
 			vita_usb_phy_hw_off(c, b);
 	}
 	return 0;
@@ -253,11 +269,17 @@ static int vita_usb_phy_suspend(struct device *dev)
 static int vita_usb_phy_resume(struct device *dev)
 {
 	struct vita_usb_phy_ctrl *c = dev_get_drvdata(dev);
+	unsigned long flags;
+	u32 mask;
 	unsigned int b;
 	int ret = 0;
 
+	spin_lock_irqsave(&c->lock, flags);
+	mask = c->powered_mask;
+	spin_unlock_irqrestore(&c->lock, flags);
+
 	for (b = 0; b < VITA_USB_BUSES; b++) {
-		if (c->powered_mask & BIT(b)) {
+		if (mask & BIT(b)) {
 			int err = vita_usb_phy_hw_on(c, b);
 			if (err && !ret)
 				ret = err;

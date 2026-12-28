@@ -215,6 +215,19 @@ static int vita_usb_phy_probe(struct platform_device *pdev)
 	if (IS_ERR(c->p2))
 		return PTR_ERR(c->p2);
 
+	c->bus2_en = devm_gpiod_get_optional(dev, "bus2-enable", GPIOD_OUT_LOW);
+	if (IS_ERR(c->bus2_en))
+		return PTR_ERR(c->bus2_en);
+
+	for (i = 0; i < VITA_USB_BUSES; i++) {
+		c->ports[i].ctrl = c;
+		c->ports[i].bus = i;
+		c->ports[i].phy = devm_phy_create(dev, NULL, &vita_usb_phy_ops);
+		if (IS_ERR(c->ports[i].phy))
+			return PTR_ERR(c->ports[i].phy);
+		phy_set_drvdata(c->ports[i].phy, &c->ports[i]);
+	}
+
 	np = of_parse_phandle(dev->of_node, "sony,syscon", 0);
 	if (np) {
 		struct device *sdev = bus_find_device(&spi_bus_type, NULL, np,
@@ -227,21 +240,8 @@ static int vita_usb_phy_probe(struct platform_device *pdev)
 			put_device(sdev);
 			return -EPROBE_DEFER;
 		}
-		device_link_add(dev, sdev, DL_FLAG_STATELESS);
+		device_link_add(dev, sdev, DL_FLAG_AUTOREMOVE_CONSUMER);
 		put_device(sdev);
-	}
-
-	c->bus2_en = devm_gpiod_get_optional(dev, "bus2-enable", GPIOD_OUT_LOW);
-	if (IS_ERR(c->bus2_en))
-		return PTR_ERR(c->bus2_en);
-
-	for (i = 0; i < VITA_USB_BUSES; i++) {
-		c->ports[i].ctrl = c;
-		c->ports[i].bus = i;
-		c->ports[i].phy = devm_phy_create(dev, NULL, &vita_usb_phy_ops);
-		if (IS_ERR(c->ports[i].phy))
-			return PTR_ERR(c->ports[i].phy);
-		phy_set_drvdata(c->ports[i].phy, &c->ports[i]);
 	}
 
 	prov = devm_of_phy_provider_register(dev, vita_usb_phy_xlate);

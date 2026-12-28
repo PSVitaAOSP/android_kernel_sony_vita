@@ -95,6 +95,7 @@ static u32 *vm_pte(struct psp2sgx_vm *vm, u32 va, bool alloc, bool *new_pde)
 		vm->pt[pde] = table_alloc(vm->sgx, &vm->pt_dma[pde]);
 		if (!vm->pt[pde])
 			return NULL;
+		wmb();
 		vm->pd[pde] = vm->pt_dma[pde] | SGX_MMU_PDE_VALID;
 		if (new_pde)
 			*new_pde = true;

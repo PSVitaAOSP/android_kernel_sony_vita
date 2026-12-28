@@ -107,8 +107,6 @@ struct psp2sgx_device {
 	struct psp2sgx_vm *current_vm;	/* the GPU's page directory, referenced */
 	struct psp2sgx_vm *ptla_vm;	/* directory 1 (PTLA), referenced */
 	u32 current_tlb_gen;		/* vm->tlb_gen at last BIF TLB invalidation */
-	bool last_use_xvm;		/* multi_vm_overlap mode of last published job */
-	bool last_use_xvm_valid;
 #define PSP2SGX_VM_SLOTS		6u
 	struct psp2sgx_dir_slot {
 		struct psp2sgx_vm *vm;	/* referenced, or NULL */

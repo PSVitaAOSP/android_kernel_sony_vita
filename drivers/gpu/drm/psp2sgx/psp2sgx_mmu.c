@@ -16,15 +16,10 @@
  * (psp2sgx_hw_set_vm).
  */
 #include <linux/dma-mapping.h>
-#include <linux/moduleparam.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 
 #include "psp2sgx_drv.h"
-
-static bool tlb_inval_on_map;
-module_param(tlb_inval_on_map, bool, 0644);
-MODULE_PARM_DESC(tlb_inval_on_map, "Invalidate BIF TLB on map-only 0->VALID PTEs (default 0)");
 
 
 static void *table_alloc(struct psp2sgx_device *sgx, dma_addr_t *dma)
@@ -113,7 +108,7 @@ int psp2sgx_vm_map_sgt(struct psp2sgx_vm *vm, u32 va, struct sg_table *sgt,
 {
 	struct sg_dma_page_iter it;
 	u32 at = va, end = va + size;
-	bool need_inval = tlb_inval_on_map;
+	bool need_inval = false;
 
 	for_each_sgtable_dma_page(sgt, &it, 0) {
 		dma_addr_t addr = sg_page_iter_dma_address(&it);
@@ -142,7 +137,7 @@ int psp2sgx_vm_map_contig(struct psp2sgx_vm *vm, u32 va, phys_addr_t pa,
 			  size_t size, u32 flags)
 {
 	u32 at;
-	bool need_inval = tlb_inval_on_map;
+	bool need_inval = false;
 
 	/* a PTE holds address bits 31..12 */
 	if (!IS_ALIGNED(pa | size, SGX_MMU_PAGE_SIZE) ||

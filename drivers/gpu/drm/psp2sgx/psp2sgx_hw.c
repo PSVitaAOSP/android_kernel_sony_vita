@@ -173,7 +173,6 @@ void psp2sgx_hw_set_vm(struct psp2sgx_device *sgx, struct psp2sgx_vm *vm)
 	psp2sgx_dir_slots_reset(sgx);
 	if (sgx->mk.state)
 		WRITE_ONCE(sgx->mk.state[SGX_MK_BIF_BANK0], 0x00010007u);
-	sgx->last_use_xvm_valid = false;
 	if (sgx->current_vm != vm) {
 		psp2sgx_vm_put(sgx->current_vm);
 		sgx->current_vm = psp2sgx_vm_get(vm);

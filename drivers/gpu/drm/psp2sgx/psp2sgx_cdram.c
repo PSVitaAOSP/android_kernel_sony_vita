@@ -46,7 +46,6 @@
 #include <linux/io.h>
 #include <linux/ioport.h>
 #include <linux/mm.h>
-#include <linux/moduleparam.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/scatterlist.h>
 #include <linux/sizes.h>
@@ -60,10 +59,6 @@
 
 #include "psp2sgx_drv.h"
 #include "psp2sgx_gem.h"
-
-static bool zero_cdram;
-module_param(zero_cdram, bool, 0644);
-MODULE_PARM_DESC(zero_cdram, "Zero CDRAM BOs on creation (default: false for performance)");
 
 #define CDRAM_CLEAR_CHUNK	SZ_1M	/* mapped at a time to zero an object */
 /*
@@ -506,13 +501,6 @@ struct drm_gem_object *psp2sgx_cdram_create(struct psp2sgx_device *sgx,
 	obj->funcs = &psp2sgx_cdram_funcs;
 	drm_gem_private_object_init(&sgx->drm, obj, size);
 	psp2sgx_bo_init(&cbo->bo, obj);
-	if (zero_cdram) {
-		err = cdram_clear(cbo->node.start, size);
-		if (err) {
-			drm_gem_object_put(obj);
-			return ERR_PTR(err);
-		}
-	}
 	return obj;
 }
 

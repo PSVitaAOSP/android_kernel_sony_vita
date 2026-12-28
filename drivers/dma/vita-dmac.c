@@ -166,6 +166,7 @@ static irqreturn_t vita_dmac_irq(int irq, void *data)
 				stat, is);
 			writel(0, ch->regs + DMAC_CTRL);
 			writel(3, ch->regs + DMAC_INTR_STATUS);
+			ch->active->vd.tx_result.result = DMA_TRANS_WRITE_FAILED;
 		}
 		vchan_cookie_complete(&ch->active->vd);
 		vita_dmac_start_next(ch);
@@ -266,8 +267,10 @@ static int vita_dmac_terminate_all(struct dma_chan *c)
 	spin_lock_irqsave(&ch->vc.lock, flags);
 	if (ch->active) {
 		writel(0, ch->regs + DMAC_CTRL);
-		readl_poll_timeout_atomic(ch->regs + DMAC_STAT, stat,
-					  !(stat & DMAC_STAT_BUSY), 1, 1000);
+		if (readl_poll_timeout_atomic(ch->regs + DMAC_STAT, stat,
+					      !(stat & DMAC_STAT_BUSY), 1, 100))
+			dev_warn_ratelimited(ch->dmac->dd.dev,
+					     "DMAC terminate timed out stat=%#x\n", stat);
 		writel(3, ch->regs + DMAC_INTR_STATUS);
 		vchan_terminate_vdesc(&ch->active->vd);
 		ch->active = NULL;

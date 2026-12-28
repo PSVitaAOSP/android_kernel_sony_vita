@@ -231,9 +231,15 @@ static u32 vip_smc(u32 service, u32 arg0, u32 arg1)
 
 static int tas_take(struct vita_vip *vip, unsigned int n)
 {
+	unsigned int i;
 	u32 v;
 
-	return readl_poll_timeout(vip->tas + TAS_LOCK(n), v, v != 1, 1, 100000);
+	for (i = 0; i < 8; i++) {
+		if (readl(vip->tas + TAS_LOCK(n)) != 1)
+			return 0;
+		cpu_relax();
+	}
+	return readl_poll_timeout(vip->tas + TAS_LOCK(n), v, v != 1, 25, 100000);
 }
 
 static void tas_give(struct vita_vip *vip, unsigned int n)

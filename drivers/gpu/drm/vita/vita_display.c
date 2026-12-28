@@ -2015,6 +2015,7 @@ static int vita_crtc_enable_vblank(struct drm_crtc *crtc)
 {
 	struct vita_display *vd = to_vd(crtc->dev);
 
+	writel(DSI_INT_VBLANK, vd->dsi + DSI_INT_STATUS);
 	writel(DSI_INT_VBLANK, vd->dsi + DSI_INT_ENABLE);
 	return 0;
 }
@@ -2295,7 +2296,10 @@ static void vita_tv_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atomic
 
 static int vita_tv_enable_vblank(struct drm_crtc *crtc)
 {
-	writel(DSI_INT_VBLANK, to_vd(crtc->dev)->hdmi_dsi + DSI_INT_ENABLE);
+	struct vita_display *vd = to_vd(crtc->dev);
+
+	writel(DSI_INT_VBLANK, vd->hdmi_dsi + DSI_INT_STATUS);
+	writel(DSI_INT_VBLANK, vd->hdmi_dsi + DSI_INT_ENABLE);
 	return 0;
 }
 

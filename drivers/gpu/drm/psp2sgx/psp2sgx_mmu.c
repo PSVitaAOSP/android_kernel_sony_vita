@@ -189,6 +189,7 @@ int psp2sgx_vm_map_contig(struct psp2sgx_vm *vm, u32 va, phys_addr_t pa,
 	for (at = 0; at < size; ) {
 		u32 cur_va = va + at;
 		u32 pde = cur_va >> SGX_MMU_PDE_SHIFT;
+		u32 pte_idx, pages, i;
 		u32 *pte;
 
 		if (IS_ALIGNED(cur_va, SGX_MMU_PDE_SPAN) &&
@@ -215,10 +216,16 @@ int psp2sgx_vm_map_contig(struct psp2sgx_vm *vm, u32 va, phys_addr_t pa,
 			psp2sgx_vm_unmap(vm, va, at);
 			return -ENOMEM;
 		}
-		if (*pte & SGX_MMU_PTE_VALID)
-			need_inval = true;
-		*pte = (u32)(pa + at) | SGX_MMU_PTE_VALID | flags;
-		at += SGX_MMU_PAGE_SIZE;
+		pte_idx = (cur_va >> SGX_MMU_PAGE_SHIFT) & (SGX_MMU_ENTRIES - 1);
+		pages = min_t(u32, (size - at) >> SGX_MMU_PAGE_SHIFT,
+			      SGX_MMU_ENTRIES - pte_idx);
+		for (i = 0; i < pages; i++) {
+			if (pte[i] & SGX_MMU_PTE_VALID)
+				need_inval = true;
+			pte[i] = (u32)(pa + at + (i << SGX_MMU_PAGE_SHIFT)) |
+				 SGX_MMU_PTE_VALID | flags;
+		}
+		at += pages << SGX_MMU_PAGE_SHIFT;
 	}
 	/* the PTEs out of the write buffer before a job walks them */
 	wmb();
@@ -233,6 +240,7 @@ void psp2sgx_vm_unmap_no_inval(struct psp2sgx_vm *vm, u32 va, size_t size)
 
 	for (at = va; at < va + size; ) {
 		u32 pde = at >> SGX_MMU_PDE_SHIFT;
+		u32 pte_idx, pages, i;
 		u32 *pte;
 
 		if (IS_ALIGNED(at, SGX_MMU_PDE_SPAN) &&
@@ -242,10 +250,15 @@ void psp2sgx_vm_unmap_no_inval(struct psp2sgx_vm *vm, u32 va, size_t size)
 			at += SGX_MMU_PDE_SPAN;
 			continue;
 		}
+		pte_idx = (at >> SGX_MMU_PAGE_SHIFT) & (SGX_MMU_ENTRIES - 1);
+		pages = min_t(u32, (va + size - at) >> SGX_MMU_PAGE_SHIFT,
+			      SGX_MMU_ENTRIES - pte_idx);
 		pte = vm_pte(vm, at, false, NULL);
-		if (pte)
-			*pte = 0;
-		at += SGX_MMU_PAGE_SIZE;
+		if (pte) {
+			for (i = 0; i < pages; i++)
+				pte[i] = 0;
+		}
+		at += pages << SGX_MMU_PAGE_SHIFT;
 	}
 	wmb();
 }

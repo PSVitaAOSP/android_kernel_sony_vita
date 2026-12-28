@@ -423,9 +423,16 @@ static void ms_stop(struct vita_msif *ms)
 static void ms_recover(struct vita_msif *ms)
 {
 	u8 reg_int;
+	u16 sys;
 
+	/* FIFO helpers require MSIF_SYSTEM_SEQ clear and IRQ masked. */
+	disable_irq(ms->irq);
+	sys = readw(ms->regs + MSIF_SYSTEM_REG);
+	writew(sys & ~MSIF_SYSTEM_SEQ, ms->regs + MSIF_SYSTEM_REG);
 	if (!ms_get_int(ms, &reg_int) && (reg_int & MS_INT_REG_BREQ))
 		ms_stop(ms);
+	writew(sys | MSIF_SYSTEM_SEQ, ms->regs + MSIF_SYSTEM_REG);
+	enable_irq(ms->irq);
 }
 
 static u32 ms_dma_flags(u32 bytes)
@@ -511,7 +518,7 @@ static int ms_run(struct vita_msif *ms, u8 cmd, u32 sector, u16 count)
 	};
 	unsigned long done;
 	unsigned int i;
-	u16 result, sys;
+	u16 result;
 	int ret;
 
 	if (ms->last_prog != (int)write) {
@@ -530,19 +537,12 @@ static int ms_run(struct vita_msif *ms, u8 cmd, u32 sector, u16 count)
 	writel_relaxed(le32_to_cpu(ms->desc[0].next), ms->regs + MSIF_DMA1_NEXT_REG);
 	writel_relaxed(le32_to_cpu(ms->desc[0].flags), ms->regs + MSIF_DMA1_FLAGS_REG);
 
-	sys = readw_relaxed(ms->regs + MSIF_SYSTEM_REG);
-	writew_relaxed(sys | MSIF_SYSTEM_SEQ, ms->regs + MSIF_SYSTEM_REG);
 	reinit_completion(&ms->done);
-	enable_irq(ms->irq);
 	writew_relaxed(0, ms->regs + MSIF_SEQ_ADDR_REG);
 	/* Single barrier flushes DMA descriptors and sequencer setup before START. */
 	writew(readw_relaxed(ms->regs + MSIF_SEQ_CTRL_REG) | MSIF_SEQ_START,
 	       ms->regs + MSIF_SEQ_CTRL_REG);
 	done = wait_for_completion_timeout(&ms->done, msecs_to_jiffies(MSIF_SEQ_TIMEOUT_MS));
-	if (done)
-		disable_irq_nosync(ms->irq);
-	else
-		disable_irq(ms->irq);
 	result = readw(ms->regs + MSIF_SEQ_RESULT_REG);
 	ret = done ? ms_result(ms, result) : -ETIMEDOUT;
 	if (ret) {
@@ -563,7 +563,6 @@ static int ms_run(struct vita_msif *ms, u8 cmd, u32 sector, u16 count)
 	}
 	writel(0, ms->regs + MSIF_DMA0_FLAGS_REG);
 	writel(0, ms->regs + MSIF_DMA1_FLAGS_REG);
-	writew(sys, ms->regs + MSIF_SYSTEM_REG);
 	if (ret)
 		ms_recover(ms);
 	return ret;
@@ -1131,18 +1130,31 @@ static int vita_msif_probe(struct platform_device *pdev)
 	ret = ms_read_reg(ms, MS_STATUS_REG_ADDR, status, sizeof(status));
 	if (!ret)
 		ms->wp = status[0] & MS_STATUS_WP;
+	/* Keep sequencer mode active and IRQ enabled after the probe FIFO read to
+	 * avoid per-command GIC enable/disable overhead (~950/s under heavy paging). */
+	writew(readw(ms->regs + MSIF_SYSTEM_REG) | MSIF_SYSTEM_SEQ,
+	       ms->regs + MSIF_SYSTEM_REG);
+	enable_irq(ms->irq);
 	capacity = vita_msif_capacity(ms);
 	if (capacity)
 		vita_msif_log_attributes(ms);
 	mutex_unlock(&ms->lock);
 
-	if (!capacity)
+	if (!capacity) {
+		disable_irq(ms->irq);
+		writew(readw(ms->regs + MSIF_SYSTEM_REG) & ~MSIF_SYSTEM_SEQ,
+		       ms->regs + MSIF_SYSTEM_REG);
 		return dev_err_probe(dev, -ENODEV,
 				     "no authenticated memory card (did the loader run msif_setup?)\n");
+	}
 
 	ret = vita_msif_add_disks(ms, capacity);
-	if (ret)
+	if (ret) {
+		disable_irq(ms->irq);
+		writew(readw(ms->regs + MSIF_SYSTEM_REG) & ~MSIF_SYSTEM_SEQ,
+		       ms->regs + MSIF_SYSTEM_REG);
 		return ret;
+	}
 
 	platform_set_drvdata(pdev, ms);
 	return 0;
@@ -1156,6 +1168,9 @@ static void vita_msif_remove(struct platform_device *pdev)
 	for (i = 0; i < ms->nr_disks; i++)
 		vita_msif_del_disk(&ms->disks[i]);
 	flush_workqueue(ms->wq);
+	disable_irq(ms->irq);
+	writew(readw(ms->regs + MSIF_SYSTEM_REG) & ~MSIF_SYSTEM_SEQ,
+	       ms->regs + MSIF_SYSTEM_REG);
 }
 
 static int vita_msif_suspend(struct device *dev)
@@ -1166,6 +1181,9 @@ static int vita_msif_suspend(struct device *dev)
 	for (i = 0; i < ms->nr_disks; i++)
 		blk_mq_quiesce_queue(ms->disks[i].disk->queue);
 	flush_workqueue(ms->wq);
+	disable_irq(ms->irq);
+	writew(readw(ms->regs + MSIF_SYSTEM_REG) & ~MSIF_SYSTEM_SEQ,
+	       ms->regs + MSIF_SYSTEM_REG);
 	return 0;
 }
 
@@ -1176,6 +1194,9 @@ static int vita_msif_resume(struct device *dev)
 
 	mutex_lock(&ms->lock);
 	ms->last_prog = -1;
+	writew(readw(ms->regs + MSIF_SYSTEM_REG) | MSIF_SYSTEM_SEQ,
+	       ms->regs + MSIF_SYSTEM_REG);
+	enable_irq(ms->irq);
 	mutex_unlock(&ms->lock);
 
 	for (i = 0; i < ms->nr_disks; i++)

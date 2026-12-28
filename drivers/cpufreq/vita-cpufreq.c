@@ -56,7 +56,7 @@ static int vita_cpufreq_init(struct cpufreq_policy *policy)
 	policy->freq_table = vita_cpufreq.freq_table;
 	policy->cpuinfo.transition_latency = vita_cpufreq.latency;
 	/* VDDA changes go through Syscon over SPI; throttle schedutil churn. */
-	policy->transition_delay_us = 25000;
+	policy->transition_delay_us = 50000;
 	policy->dvfs_possible_from_any_cpu = true;
 
 	return 0;

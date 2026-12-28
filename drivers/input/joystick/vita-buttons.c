@@ -122,7 +122,7 @@ static void vita_syscon_buttons_poll(struct input_dev *input)
 		memcpy(pad->last_payload, payload, 8);
 		pad->idle_polls = 0;
 		if (pad->slow) {
-			input_set_poll_interval(input, 8);
+			input_set_poll_interval(input, 16);
 			pad->slow = false;
 		}
 	} else if (!pad->slow && ++pad->idle_polls >= 250) {
@@ -175,7 +175,7 @@ static int vita_syscon_buttons_probe(struct platform_device *pdev)
 		return err;
 	}
 
-	input_set_poll_interval(idev, 8);
+	input_set_poll_interval(idev, 16);
 
 	err = vita_syscon_buttons_set_analog(syscon, true);
 	if (err)

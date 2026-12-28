@@ -8,6 +8,8 @@
 
 #ifndef __ASSEMBLY__
 
+#include <linux/types.h>
+
 struct mm_struct;
 
 #ifdef CONFIG_VDSO
@@ -15,6 +17,9 @@ struct mm_struct;
 void arm_install_vdso(struct mm_struct *mm, unsigned long addr);
 
 extern unsigned int vdso_total_pages;
+#ifdef CONFIG_ARCH_VITA
+extern phys_addr_t vita_systimer_phys;
+#endif
 
 #else /* CONFIG_VDSO */
 

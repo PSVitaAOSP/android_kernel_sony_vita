@@ -2545,8 +2545,8 @@ static int vita_modeset_init(struct vita_display *vd)
 	ret = drmm_mode_config_init(drm);
 	if (ret)
 		return ret;
-	drm->mode_config.min_width = vd->tv ? HDMI_WIDTH : OLED_WIDTH;
-	drm->mode_config.min_height = vd->tv ? HDMI_HEIGHT : OLED_HEIGHT;
+	drm->mode_config.min_width = 16;
+	drm->mode_config.min_height = 8;
 	drm->mode_config.max_width = 4096;
 	drm->mode_config.max_height = 4096;
 	drm->mode_config.preferred_depth = 24;

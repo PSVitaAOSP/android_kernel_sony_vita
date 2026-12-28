@@ -27,6 +27,7 @@
 #include <linux/of_address.h>
 #include <linux/sched_clock.h>
 #include <linux/syscore_ops.h>
+#include <asm/vdso.h>
 
 #define LT_COUNT_LO		0x00
 #define LT_COUNT_HI		0x04
@@ -42,6 +43,9 @@
 #define LT_STATUS_ALL		(BIT(0) | BIT(1))
 
 static void __iomem *vita_lt;
+#if defined(CONFIG_VDSO) && defined(CONFIG_ARCH_VITA)
+phys_addr_t vita_systimer_phys;
+#endif
 
 /* The high word is read on both sides of the low word to catch a carry. */
 static u64 notrace vita_lt_read(void)
@@ -68,6 +72,9 @@ static struct clocksource vita_cs = {
 	.read	= vita_cs_read,
 	.mask	= CLOCKSOURCE_MASK(64),
 	.flags	= CLOCK_SOURCE_IS_CONTINUOUS,
+#if defined(CONFIG_VDSO) && defined(CONFIG_ARCH_VITA)
+	.vdso_clock_mode = VDSO_CLOCKMODE_ARCHTIMER,
+#endif
 };
 
 static unsigned long vita_delay_read(void)
@@ -111,12 +118,15 @@ static struct syscore vita_lt_syscore = {
 
 static int __init vita_systimer_init(struct device_node *np)
 {
+	struct resource res;
 	unsigned long rate;
 	struct clk *clk;
 	u32 start;
 	int i, ret;
 
-	vita_lt = of_iomap(np, 0);
+	if (of_address_to_resource(np, 0, &res))
+		return -ENXIO;
+	vita_lt = ioremap(res.start, resource_size(&res));
 	if (!vita_lt)
 		return -ENXIO;
 
@@ -150,6 +160,10 @@ static int __init vita_systimer_init(struct device_node *np)
 	ret = clocksource_register_hz(&vita_cs, rate);
 	if (ret)
 		goto disable;
+#if defined(CONFIG_VDSO) && defined(CONFIG_ARCH_VITA)
+	if (resource_size(&res) >= PAGE_SIZE && !(res.start & ~PAGE_MASK))
+		vita_systimer_phys = res.start;
+#endif
 	register_syscore(&vita_lt_syscore);
 	pr_info("%pOF: clocksource at %lu Hz\n", np, rate);
 	return 0;

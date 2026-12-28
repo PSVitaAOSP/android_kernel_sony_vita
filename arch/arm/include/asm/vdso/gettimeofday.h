@@ -109,14 +109,31 @@ static __always_inline int clock_getres32_fallback(
 
 static inline bool arm_vdso_hres_capable(void)
 {
-	return IS_ENABLED(CONFIG_ARM_ARCH_TIMER);
+	return IS_ENABLED(CONFIG_ARM_ARCH_TIMER) || IS_ENABLED(CONFIG_ARCH_VITA);
 }
 #define __arch_vdso_hres_capable arm_vdso_hres_capable
 
 static __always_inline u64 __arch_get_hw_counter(int clock_mode,
 						 const struct vdso_time_data *vd)
 {
-#ifdef CONFIG_ARM_ARCH_TIMER
+#if defined(CONFIG_ARCH_VITA) && defined(BUILD_VDSO32)
+	extern const volatile u32 __vita_systimer_base[] __attribute__((visibility("hidden")));
+	const volatile u32 *base = __vita_systimer_base;
+	u32 hi, lo, again;
+
+	if (clock_mode == VDSO_CLOCKMODE_NONE)
+		return 0;
+
+	/* vita-systimer: +0x00 LT_COUNT_LO, +0x04 LT_COUNT_HI (48 MHz) */
+	hi = base[1];
+	do {
+		again = hi;
+		lo = base[0];
+		hi = base[1];
+	} while (hi != again);
+
+	return ((u64)hi << 32) | lo;
+#elif defined(CONFIG_ARM_ARCH_TIMER)
 	u64 cycle_now;
 
 	/*

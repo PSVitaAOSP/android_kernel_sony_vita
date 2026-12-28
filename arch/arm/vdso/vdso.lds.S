@@ -21,6 +21,9 @@ OUTPUT_ARCH(arm)
 SECTIONS
 {
 	VDSO_VVAR_SYMS
+#ifdef CONFIG_ARCH_VITA
+	PROVIDE(__vita_systimer_base = . - (__VDSO_PAGES + 1) * PAGE_SIZE);
+#endif
 
 	. = SIZEOF_HEADERS;
 

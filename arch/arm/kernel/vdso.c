@@ -10,6 +10,7 @@
 #include <linux/vdso_datastore.h>
 #include <linux/elf.h>
 #include <linux/err.h>
+#include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/mm.h>
 #include <linux/of.h>
@@ -28,11 +29,43 @@
 #define MAX_SYMNAME	64
 
 static struct page **vdso_text_pagelist;
+static unsigned int vdso_text_pages __ro_after_init;
 
 extern char vdso_start[], vdso_end[];
 
 /* Total number of pages needed for the data and text portions of the VDSO. */
 unsigned int vdso_total_pages __ro_after_init;
+
+#ifdef CONFIG_ARCH_VITA
+static vm_fault_t vita_timer_fault(const struct vm_special_mapping *sm,
+				   struct vm_area_struct *vma,
+				   struct vm_fault *vmf)
+{
+	return VM_FAULT_SIGBUS;
+}
+
+static int vita_timer_mremap(const struct vm_special_mapping *sm,
+			     struct vm_area_struct *new_vma)
+{
+	return -EINVAL;
+}
+
+static const struct vm_special_mapping vita_timer_mapping = {
+	.name = "[vita-timer]",
+	.fault = vita_timer_fault,
+	.mremap = vita_timer_mremap,
+};
+
+static bool vita_timer_vdso_enabled(void)
+{
+	return vita_systimer_phys != 0;
+}
+#else
+static bool vita_timer_vdso_enabled(void)
+{
+	return false;
+}
+#endif
 
 static int vdso_mremap(const struct vm_special_mapping *sm,
 		struct vm_area_struct *new_vma)
@@ -157,7 +190,7 @@ static void __init patch_vdso(void *ehdr)
 	 * want programs to incur the slight additional overhead of
 	 * dispatching through the VDSO only to fall back to syscalls.
 	 */
-	if (!cntvct_functional()) {
+	if (!cntvct_functional() && !vita_timer_vdso_enabled()) {
 		vdso_nullpatch_one(&einfo, "__vdso_gettimeofday");
 		vdso_nullpatch_one(&einfo, "__vdso_clock_gettime");
 		vdso_nullpatch_one(&einfo, "__vdso_clock_gettime64");
@@ -192,9 +225,12 @@ static int __init vdso_init(void)
 	}
 
 	vdso_text_mapping.pages = vdso_text_pagelist;
+	vdso_text_pages = text_pages;
 
 	vdso_total_pages = VDSO_NR_PAGES; /* for the data/vvar pages */
 	vdso_total_pages += text_pages;
+	if (vita_timer_vdso_enabled())
+		vdso_total_pages += 1; /* read-only vita-systimer MMIO page */
 
 	patch_vdso(vdso_start);
 
@@ -215,12 +251,28 @@ void arm_install_vdso(struct mm_struct *mm, unsigned long addr)
 	if (vdso_text_pagelist == NULL)
 		return;
 
+#ifdef CONFIG_ARCH_VITA
+	if (vita_systimer_phys) {
+		vma = _install_special_mapping(mm, addr, PAGE_SIZE,
+					       VM_READ | VM_IO | VM_PFNMAP,
+					       &vita_timer_mapping);
+		if (IS_ERR(vma))
+			return;
+		if (io_remap_pfn_range(vma, addr,
+				       vita_systimer_phys >> PAGE_SHIFT,
+				       PAGE_SIZE,
+				       pgprot_noncached(PAGE_READONLY)))
+			return;
+		addr += PAGE_SIZE;
+	}
+#endif
+
 	if (IS_ERR(vdso_install_vvar_mapping(mm, addr)))
 		return;
 
 	/* Account for vvar pages. */
 	addr += VDSO_NR_PAGES * PAGE_SIZE;
-	len = (vdso_total_pages - VDSO_NR_PAGES) << PAGE_SHIFT;
+	len = vdso_text_pages << PAGE_SHIFT;
 
 	vma = _install_special_mapping(mm, addr, len,
 		VM_READ | VM_EXEC | VM_MAYREAD | VM_MAYWRITE | VM_MAYEXEC,

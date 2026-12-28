@@ -663,7 +663,8 @@ static bool mk_supervised(u32 reg)
 
 	return r == SGX_SOFT_RESET ||
 	       (r >= SGX_USE_CODE_BASE(0) && r <= SGX_USE_CODE_BASE(15)) ||
-	       r == SGX_BIF_DIR_LIST_BASE(0) || r == SGX_BIF_DIR_LIST_BASE(7);
+	       (r >= SGX_BIF_DIR_LIST_BASE(1) && r <= SGX_BIF_DIR_LIST_BASE(7)) ||
+	       r == SGX_BIF_DIR_LIST_BASE(0) || r == SGX_BIF_BANK0;
 }
 
 /* One SLC request, as slc_request() makes it */
@@ -1770,6 +1771,8 @@ static int mk_publish(struct psp2sgx_job *job, struct dma_fence *fence)
 	u32 tlb_gen = (u32)atomic_read(&vm->tlb_gen);
 	bool vm_changed = vm != sgx->current_vm;
 	bool use_xvm = multi_vm_overlap;
+	bool mode_changed = !sgx->last_use_xvm_valid || use_xvm != sgx->last_use_xvm;
+	bool ptla_changed = job->transfer && vm != sgx->ptla_vm;
 	int slot_idx = -1;
 	u8 hw_slot = 0;
 	bool need_dir_load, inval_tlb, can_split;
@@ -1779,6 +1782,9 @@ static int mk_publish(struct psp2sgx_job *job, struct dma_fence *fence)
 	bool was_busy = READ_ONCE(st[SGX_MK_BUSY]) != 0;
 	unsigned long flags;
 	int err;
+
+	if (mode_changed)
+		psp2sgx_dir_slots_reset(sgx);
 
 	if (use_xvm) {
 		for (i = 0; i < PSP2SGX_VM_SLOTS; i++) {
@@ -1790,7 +1796,7 @@ static int mk_publish(struct psp2sgx_job *job, struct dma_fence *fence)
 		if (slot_idx >= 0) {
 			hw_slot = vm_dir_slots[slot_idx];
 			need_dir_load = false;
-			inval_tlb = tlb_gen != sgx->dir_slots[slot_idx].tlb_gen;
+			inval_tlb = tlb_gen != sgx->dir_slots[slot_idx].tlb_gen || ptla_changed;
 		} else {
 			/* Pick an empty slot or LRU slot by last_seq */
 			slot_idx = 0;
@@ -1807,12 +1813,12 @@ static int mk_publish(struct psp2sgx_job *job, struct dma_fence *fence)
 			need_dir_load = true;
 			inval_tlb = true;
 		}
-		can_split = overlap && sgx->pb.loaded && !job->transfer &&
+		can_split = overlap && sgx->pb.loaded && !job->transfer && !mode_changed &&
 			    !need_dir_load && !inval_tlb && job->mk_ta_ops && job->mk_3d_ops;
 	} else {
-		need_dir_load = vm_changed;
-		inval_tlb = vm_changed || tlb_gen != sgx->current_tlb_gen;
-		can_split = overlap && sgx->pb.loaded && !job->transfer &&
+		need_dir_load = mode_changed || vm_changed;
+		inval_tlb = need_dir_load || ptla_changed || tlb_gen != sgx->current_tlb_gen;
+		can_split = overlap && sgx->pb.loaded && !job->transfer && !mode_changed &&
 			    !vm_changed && !inval_tlb && job->mk_ta_ops && job->mk_3d_ops;
 	}
 
@@ -1934,11 +1940,17 @@ static int mk_publish(struct psp2sgx_job *job, struct dma_fence *fence)
 		sgx->mk_slot_shape3[idx3] = s_3d;
 		if (use_xvm && slot_idx >= 0)
 			sgx->dir_slots[slot_idx].last_seq = seq;
+		if (ptla_changed) {
+			psp2sgx_vm_put(sgx->ptla_vm);
+			sgx->ptla_vm = psp2sgx_vm_get(vm);
+		}
 		if (vm != sgx->current_vm) {
 			psp2sgx_vm_put(sgx->current_vm);
 			sgx->current_vm = psp2sgx_vm_get(vm);
 		}
 		sgx->current_tlb_gen = tlb_gen;
+		sgx->last_use_xvm = use_xvm;
+		sgx->last_use_xvm_valid = true;
 
 		spin_lock_irqsave(&sgx->fence_lock, flags);
 		if (fence) {
@@ -1991,8 +2003,8 @@ static int mk_publish(struct psp2sgx_job *job, struct dma_fence *fence)
 
 		mk_add(&m, SGX_MK_OP_WAIT_STATE, SGX_MK_3D_DONE, 0, sgx->mk_end);
 		mk_prefix(&m, need_dir_load ? vm : NULL, hw_slot,
-			  (need_dir_load || job->transfer || vm_changed) ? vm : NULL,
-			  use_xvm || need_dir_load, inval_tlb);
+			  ptla_changed ? vm : NULL,
+			  use_xvm || need_dir_load || mode_changed, inval_tlb);
 		if (!job->transfer) {
 			mk_add(&m, SGX_MK_OP_WRITE, SGX_CLKGATECTL2, 0, SGX_CLKGATECTL2_USE_ON);
 			mk_add(&m, SGX_MK_OP_WRITE, SGX_DMS_CTRL, 0, SGX_DMS_CTRL_JOB);
@@ -2050,11 +2062,17 @@ static int mk_publish(struct psp2sgx_job *job, struct dma_fence *fence)
 			sgx->dir_slots[slot_idx].tlb_gen = tlb_gen;
 			sgx->dir_slots[slot_idx].last_seq = sgx->mk_end + 1;
 		}
+		if (ptla_changed) {
+			psp2sgx_vm_put(sgx->ptla_vm);
+			sgx->ptla_vm = psp2sgx_vm_get(vm);
+		}
 		if (vm != sgx->current_vm) {
 			psp2sgx_vm_put(sgx->current_vm);
 			sgx->current_vm = psp2sgx_vm_get(vm);
 		}
 		sgx->current_tlb_gen = tlb_gen;
+		sgx->last_use_xvm = use_xvm;
+		sgx->last_use_xvm_valid = true;
 
 		spin_lock_irqsave(&sgx->fence_lock, flags);
 		if (fence) {
@@ -2571,6 +2589,55 @@ void psp2sgx_sched_fini(struct psp2sgx_device *sgx)
 	kmem_cache_destroy(psp2sgx_job_cache);
 	psp2sgx_fence_cache = NULL;
 	psp2sgx_job_cache = NULL;
+}
+
+void psp2sgx_vm_evict(struct psp2sgx_device *sgx, struct psp2sgx_vm *vm)
+{
+	unsigned int i, drops = 0;
+
+	if (!vm)
+		return;
+	mutex_lock(&sgx->hw_lock);
+	for (;;) {
+		struct dma_fence *fence = NULL;
+		struct psp2sgx_job *j;
+		unsigned long flags;
+
+		spin_lock_irqsave(&sgx->fence_lock, flags);
+		list_for_each_entry_reverse(j, &sgx->mk_jobs, mk_link) {
+			if (j->vm == vm && j->done) {
+				fence = dma_fence_get(j->done);
+				break;
+			}
+		}
+		spin_unlock_irqrestore(&sgx->fence_lock, flags);
+		if (!fence)
+			break;
+		mutex_unlock(&sgx->hw_lock);
+		dma_fence_wait(fence, false);
+		dma_fence_put(fence);
+		mutex_lock(&sgx->hw_lock);
+	}
+	for (i = 0; i < PSP2SGX_VM_SLOTS; i++) {
+		if (sgx->dir_slots[i].vm == vm) {
+			sgx->dir_slots[i].vm = NULL;
+			sgx->dir_slots[i].tlb_gen = 0;
+			sgx->dir_slots[i].last_seq = 0;
+			drops++;
+		}
+	}
+	if (sgx->ptla_vm == vm) {
+		sgx->ptla_vm = NULL;
+		drops++;
+	}
+	if (sgx->current_vm == vm) {
+		sgx->current_vm = NULL;
+		sgx->current_tlb_gen = 0;
+		drops++;
+	}
+	mutex_unlock(&sgx->hw_lock);
+	while (drops--)
+		psp2sgx_vm_put(vm);
 }
 
 /* ------------------------------------------------------------------ submit */

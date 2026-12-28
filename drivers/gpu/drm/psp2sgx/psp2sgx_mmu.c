@@ -16,10 +16,15 @@
  * (psp2sgx_hw_set_vm).
  */
 #include <linux/dma-mapping.h>
+#include <linux/moduleparam.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 
 #include "psp2sgx_drv.h"
+
+static bool tlb_inval_on_map;
+module_param(tlb_inval_on_map, bool, 0644);
+MODULE_PARM_DESC(tlb_inval_on_map, "Invalidate BIF TLB on map-only 0->VALID PTEs (default 0)");
 
 
 static void *table_alloc(struct psp2sgx_device *sgx, dma_addr_t *dma)
@@ -83,7 +88,7 @@ void psp2sgx_vm_put(struct psp2sgx_vm *vm)
 		kref_put(&vm->ref, psp2sgx_vm_release);
 }
 
-static u32 *vm_pte(struct psp2sgx_vm *vm, u32 va, bool alloc)
+static u32 *vm_pte(struct psp2sgx_vm *vm, u32 va, bool alloc, bool *new_pde)
 {
 	u32 pde = va >> SGX_MMU_PDE_SHIFT;
 
@@ -96,6 +101,8 @@ static u32 *vm_pte(struct psp2sgx_vm *vm, u32 va, bool alloc)
 		if (!vm->pt[pde])
 			return NULL;
 		vm->pd[pde] = vm->pt_dma[pde] | SGX_MMU_PDE_VALID;
+		if (new_pde)
+			*new_pde = true;
 	}
 	return &vm->pt[pde][(va >> SGX_MMU_PAGE_SHIFT) % SGX_MMU_ENTRIES];
 }
@@ -106,6 +113,7 @@ int psp2sgx_vm_map_sgt(struct psp2sgx_vm *vm, u32 va, struct sg_table *sgt,
 {
 	struct sg_dma_page_iter it;
 	u32 at = va, end = va + size;
+	bool need_inval = tlb_inval_on_map;
 
 	for_each_sgtable_dma_page(sgt, &it, 0) {
 		dma_addr_t addr = sg_page_iter_dma_address(&it);
@@ -113,16 +121,19 @@ int psp2sgx_vm_map_sgt(struct psp2sgx_vm *vm, u32 va, struct sg_table *sgt,
 
 		if (at >= end)
 			break;
-		pte = vm_pte(vm, at, true);
+		pte = vm_pte(vm, at, true, &need_inval);
 		if (!pte) {
 			psp2sgx_vm_unmap(vm, va, at - va);
 			return -ENOMEM;
 		}
+		if (*pte & SGX_MMU_PTE_VALID)
+			need_inval = true;
 		*pte = (u32)addr | SGX_MMU_PTE_VALID | flags;
 		at += SGX_MMU_PAGE_SIZE;
 	}
 	wmb();
-	atomic_inc(&vm->tlb_gen);
+	if (need_inval)
+		atomic_inc(&vm->tlb_gen);
 	return at >= end ? 0 : -EINVAL;
 }
 
@@ -131,23 +142,27 @@ int psp2sgx_vm_map_contig(struct psp2sgx_vm *vm, u32 va, phys_addr_t pa,
 			  size_t size, u32 flags)
 {
 	u32 at;
+	bool need_inval = tlb_inval_on_map;
 
 	/* a PTE holds address bits 31..12 */
 	if (!IS_ALIGNED(pa | size, SGX_MMU_PAGE_SIZE) ||
 	    pa + size - 1 > U32_MAX)
 		return -EINVAL;
 	for (at = 0; at < size; at += SGX_MMU_PAGE_SIZE) {
-		u32 *pte = vm_pte(vm, va + at, true);
+		u32 *pte = vm_pte(vm, va + at, true, &need_inval);
 
 		if (!pte) {
 			psp2sgx_vm_unmap(vm, va, at);
 			return -ENOMEM;
 		}
+		if (*pte & SGX_MMU_PTE_VALID)
+			need_inval = true;
 		*pte = (u32)(pa + at) | SGX_MMU_PTE_VALID | flags;
 	}
 	/* the PTEs out of the write buffer before a job walks them */
 	wmb();
-	atomic_inc(&vm->tlb_gen);
+	if (need_inval)
+		atomic_inc(&vm->tlb_gen);
 	return 0;
 }
 
@@ -156,7 +171,7 @@ void psp2sgx_vm_unmap(struct psp2sgx_vm *vm, u32 va, size_t size)
 	u32 at;
 
 	for (at = va; at < va + size; at += SGX_MMU_PAGE_SIZE) {
-		u32 *pte = vm_pte(vm, at, false);
+		u32 *pte = vm_pte(vm, at, false, NULL);
 
 		if (pte)
 			*pte = 0;
@@ -178,7 +193,7 @@ u32 psp2sgx_vm_pte_read(struct psp2sgx_vm *vm, u32 va)
 		       READ_ONCE(vm->sgx->pb.pt[n][(va >> SGX_MMU_PAGE_SHIFT) % SGX_MMU_ENTRIES]) : 0;
 	}
 	mutex_lock(&vm->lock);
-	pte = vm_pte(vm, va, false);
+	pte = vm_pte(vm, va, false, NULL);
 	mutex_unlock(&vm->lock);
 	return pte ? READ_ONCE(*pte) : 0;
 }

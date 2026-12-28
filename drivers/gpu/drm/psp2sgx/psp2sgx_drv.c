@@ -121,9 +121,11 @@ err_free:
 
 static void psp2sgx_postclose(struct drm_device *drm, struct drm_file *file)
 {
+	struct psp2sgx_device *sgx = container_of(drm, struct psp2sgx_device, drm);
 	struct psp2sgx_file *pf = file->driver_priv;
 
 	drm_sched_entity_destroy(&pf->entity);
+	psp2sgx_vm_evict(sgx, pf->vm);
 	psp2sgx_vm_put(pf->vm);
 	kfree(pf);
 }
@@ -275,6 +277,8 @@ err_sched:
 	psp2sgx_dir_slots_reset(sgx);
 	psp2sgx_vm_put(sgx->current_vm);
 	sgx->current_vm = NULL;
+	psp2sgx_vm_put(sgx->ptla_vm);
+	sgx->ptla_vm = NULL;
 err_vm:
 	psp2sgx_vm_put(sgx->kernel_vm);
 err_mk:
@@ -296,6 +300,8 @@ static void psp2sgx_remove(struct platform_device *pdev)
 	psp2sgx_dir_slots_reset(sgx);
 	psp2sgx_vm_put(sgx->current_vm);
 	sgx->current_vm = NULL;
+	psp2sgx_vm_put(sgx->ptla_vm);
+	sgx->ptla_vm = NULL;
 	psp2sgx_hw_power_off(sgx);
 	devm_free_irq(sgx->dev, sgx->irq, sgx);
 	psp2sgx_vm_put(sgx->kernel_vm);

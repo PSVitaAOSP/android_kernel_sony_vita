@@ -105,7 +105,10 @@ struct psp2sgx_device {
 	int irq;
 	struct clk *clk;		/* the core clock (BaseClk's, read-only) */
 	struct psp2sgx_vm *current_vm;	/* the GPU's page directory, referenced */
+	struct psp2sgx_vm *ptla_vm;	/* directory 1 (PTLA), referenced */
 	u32 current_tlb_gen;		/* vm->tlb_gen at last BIF TLB invalidation */
+	bool last_use_xvm;		/* multi_vm_overlap mode of last published job */
+	bool last_use_xvm_valid;
 #define PSP2SGX_VM_SLOTS		6u
 	struct psp2sgx_dir_slot {
 		struct psp2sgx_vm *vm;	/* referenced, or NULL */
@@ -316,6 +319,7 @@ bool psp2sgx_vm_node_at(struct psp2sgx_vm *vm, u32 va, u32 *start, u32 *size);
 int psp2sgx_pb_link(struct psp2sgx_device *sgx);
 int psp2sgx_sched_init(struct psp2sgx_device *sgx);
 void psp2sgx_sched_fini(struct psp2sgx_device *sgx);
+void psp2sgx_vm_evict(struct psp2sgx_device *sgx, struct psp2sgx_vm *vm);
 bool psp2sgx_job_irq_hard(struct psp2sgx_device *sgx);
 void psp2sgx_job_irq(struct psp2sgx_device *sgx);
 int psp2sgx_ioctl_submit(struct drm_device *drm, void *data,

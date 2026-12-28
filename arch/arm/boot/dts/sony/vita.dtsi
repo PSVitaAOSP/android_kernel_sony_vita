@@ -638,9 +638,14 @@
 			reg-names = "dsi", "iftu-a", "iftu-b", "iftu-ctl", "spi",
 				    "misc", "reset", "gate", "baseclk",
 				    "iftu1-a", "iftu1-ctl", "iftu1-b", "dsi1";
-			interrupts = <GIC_SPI 181 IRQ_TYPE_LEVEL_HIGH>,	/* ID 213 */
-				     <GIC_SPI 178 IRQ_TYPE_LEVEL_HIGH>;	/* ID 210 */
-			interrupt-names = "dsi0", "dsi1";
+			interrupts = <GIC_SPI 181 IRQ_TYPE_LEVEL_HIGH>,	/* ID 213: DSI0 */
+				     <GIC_SPI 178 IRQ_TYPE_LEVEL_HIGH>,	/* ID 210: DSI1 */
+				     <GIC_SPI 172 IRQ_TYPE_LEVEL_HIGH>,	/* ID 204: IFTU0a */
+				     <GIC_SPI 173 IRQ_TYPE_LEVEL_HIGH>,	/* ID 205: IFTU0b */
+				     <GIC_SPI 174 IRQ_TYPE_LEVEL_HIGH>,	/* ID 206: IFTU1a */
+				     <GIC_SPI 175 IRQ_TYPE_LEVEL_HIGH>;	/* ID 207: IFTU1b */
+			interrupt-names = "dsi0", "dsi1",
+					  "iftu0a", "iftu0b", "iftu1a", "iftu1b";
 			power-gpios = <&gpio0 0 GPIO_ACTIVE_HIGH>;
 			status = "disabled";
 		};

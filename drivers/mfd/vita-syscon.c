@@ -2,6 +2,7 @@
 // Copyright (C) 2021 Sergi Granell
 
 #include <linux/module.h>
+#include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/spi/spi.h>
 #include <linux/of.h>
@@ -13,6 +14,18 @@
 static unsigned long busy_retries;
 module_param(busy_retries, ulong, 0444);
 MODULE_PARM_DESC(busy_retries, "Count of Syscon 0x80/0x81 busy retry replies");
+
+static unsigned long busy_last_cmd;
+module_param(busy_last_cmd, ulong, 0444);
+MODULE_PARM_DESC(busy_last_cmd, "Last Syscon command returning 0x80/0x81");
+
+static unsigned long busy_max_attempts;
+module_param(busy_max_attempts, ulong, 0444);
+MODULE_PARM_DESC(busy_max_attempts, "Max consecutive busy retries on a single command");
+
+static bool tx_idle_low;
+module_param(tx_idle_low, bool, 0644);
+MODULE_PARM_DESC(tx_idle_low, "Drive SYSCON_OUT (GPIO0 port 3) low while idle as SceSyscon does");
 
 static const struct mfd_cell vita_syscon_devs[] = {
 	{
@@ -69,6 +82,7 @@ static int vita_syscon_transfer(struct vita_syscon *syscon, u8 *tx, void *rx, in
 	unsigned int timeout;
 	int ret = 0;
 	int tx_size = SYSCON_TX_HEADER_SIZE + tx[SYSCON_TX_LENGTH];
+	unsigned int attempt = 0;
 	bool mode_changed = false;
 	u8 res, mode;
 
@@ -94,7 +108,7 @@ static int vita_syscon_transfer(struct vita_syscon *syscon, u8 *tx, void *rx, in
 		spi_message_add_tail(&tx_xfer, &msg);
 		ret = spi_sync_locked(spi, &msg);
 		if (ret < 0) {
-			syscon_set_tx_gpio(syscon, false);
+			syscon_set_tx_gpio(syscon, tx_idle_low);
 			goto out;
 		}
 
@@ -104,6 +118,8 @@ static int vita_syscon_transfer(struct vita_syscon *syscon, u8 *tx, void *rx, in
 		timeout = wait_for_completion_timeout(&syscon->rx_irq,
 						      msecs_to_jiffies(250));
 		if (!timeout) {
+			if (tx_idle_low)
+				syscon_set_tx_gpio(syscon, true);
 			dev_warn(&spi->dev, "%s: RX IRQ timeout", dev_name(&spi->dev));
 			ret = -ETIMEDOUT;
 			goto out;
@@ -113,11 +129,30 @@ static int vita_syscon_transfer(struct vita_syscon *syscon, u8 *tx, void *rx, in
 		spi_message_init(&msg);
 		spi_message_add_tail(&rx_xfer, &msg);
 		ret = spi_sync_locked(spi, &msg);
+		if (tx_idle_low)
+			syscon_set_tx_gpio(syscon, true);
 		if (ret < 0)
 			goto out;
 		res = ((u8 *)rx)[SYSCON_RX_RESULT];
-		if (res == 0x80 || res == 0x81)
+		if (res == 0x80 || res == 0x81) {
+			unsigned int cmd = tx[SYSCON_TX_CMD_LO] | (tx[SYSCON_TX_CMD_HI] << 8);
+
 			busy_retries++;
+			busy_last_cmd = cmd;
+			if (++attempt > busy_max_attempts)
+				busy_max_attempts = attempt;
+			if (attempt >= 64) {
+				dev_warn_ratelimited(&spi->dev,
+						     "syscon cmd %#04x busy timeout (res=%#02x)\n",
+						     cmd, res);
+				ret = -EBUSY;
+				goto out;
+			}
+			if (attempt <= 2)
+				usleep_range(500, 1000);
+			else
+				usleep_range(1000, 2000);
+		}
 	} while (res == 0x80 || res == 0x81);
 
 	/* every reply carries the status byte, as SceSyscon watches it */

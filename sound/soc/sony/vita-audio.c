@@ -312,6 +312,20 @@ static int vita_pcm_prepare(struct snd_soc_component *component,
 
 	if (WARN_ON(runtime->periods > PCM_PERIODS_MAX || period_bytes % d->burst))
 		return -EINVAL;
+
+	/*
+	 * Stopping DMAC4 aborts an in-flight burst asynchronously, which can leave the I2S
+	 * slave FIFO misaligned across subsequent streams. Reset the slave unit on prepare
+	 * while I2S3 keeps driving the bus clocks.
+	 */
+	if (d == &va->dir[VITA_I2S_OUT]) {
+		vita_audio_unit_start(va, 7, va->i2s7);
+		vita_audio_slave_on(va->i2s7);
+	} else if (d == &va->dir[VITA_I2S_IN]) {
+		vita_audio_unit_start(va, 1, va->i2s1);
+		vita_audio_slave_on(va->i2s1);
+	}
+
 	d->periods = runtime->periods;
 	d->period_bytes = period_bytes;
 	for (i = 0; i < d->periods; i++) {
@@ -350,6 +364,7 @@ static int vita_pcm_trigger(struct snd_soc_component *component,
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
+		writel(readl(c + DMAC_INTSTAT), c + DMAC_INTSTAT);
 		spin_lock(&va->lock);
 		d->substream = substream;
 		writel(readl(va->dmac + DMAC_GATE_MASK(0)) | BIT(d->ch),

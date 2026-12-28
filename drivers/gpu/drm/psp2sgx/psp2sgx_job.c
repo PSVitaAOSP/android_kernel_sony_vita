@@ -1905,7 +1905,7 @@ static void mk_stopped(struct psp2sgx_device *sgx, const char *why)
 static bool mk_irq_hard(struct psp2sgx_device *sgx)
 {
 	u32 *st = sgx->mk.state;
-	struct psp2sgx_job *job, *last = NULL;
+	struct psp2sgx_job *job;
 	unsigned long flags;
 	bool wake = false;
 
@@ -1928,9 +1928,24 @@ static bool mk_irq_hard(struct psp2sgx_device *sgx)
 				if (te->mk_count == job->mk_count)
 					te->done_kt = now;
 			}
-			dma_fence_signal_locked(job->done);
+			/* Update mk_prev and unlink before signaling: drm_sched may free job immediately. */
+			if (job->vm == sgx->mk_prev.vm) {
+				sgx->mk_prev.seqno = job->seqno;
+				sgx->mk_prev.pid = pid_nr(job->pid);
+				memcpy(sgx->mk_prev.comm, job->comm, sizeof(sgx->mk_prev.comm));
+			} else if (!sgx->mk_prev.drop) {
+				sgx->mk_prev.drop = sgx->mk_prev.vm;
+				sgx->mk_prev.vm = psp2sgx_vm_get(job->vm);
+				sgx->mk_prev.seqno = job->seqno;
+				sgx->mk_prev.pid = pid_nr(job->pid);
+				memcpy(sgx->mk_prev.comm, job->comm, sizeof(sgx->mk_prev.comm));
+				if (sgx->mk_prev.drop)
+					wake = true;
+			} else {
+				wake = true;
+			}
 			list_del_init(&job->mk_link);
-			last = job;
+			dma_fence_signal_locked(job->done);
 		}
 		if (!job)
 			break;
@@ -1938,23 +1953,6 @@ static bool mk_irq_hard(struct psp2sgx_device *sgx)
 		/* counted before the arm reached the GPU: no wake comes for it */
 		if ((s32)(READ_ONCE(st[SGX_MK_DONE]) - job->mk_count) < 0)
 			break;
-	}
-	if (last) {
-		if (last->vm == sgx->mk_prev.vm) {
-			sgx->mk_prev.seqno = last->seqno;
-			sgx->mk_prev.pid = pid_nr(last->pid);
-			memcpy(sgx->mk_prev.comm, last->comm, sizeof(sgx->mk_prev.comm));
-		} else if (!sgx->mk_prev.drop) {
-			sgx->mk_prev.drop = sgx->mk_prev.vm;
-			sgx->mk_prev.vm = psp2sgx_vm_get(last->vm);
-			sgx->mk_prev.seqno = last->seqno;
-			sgx->mk_prev.pid = pid_nr(last->pid);
-			memcpy(sgx->mk_prev.comm, last->comm, sizeof(sgx->mk_prev.comm));
-			if (sgx->mk_prev.drop)
-				wake = true;
-		} else {
-			wake = true;
-		}
 	}
 	if (sgx->job_time.jobs >= 2000)
 		wake = true;

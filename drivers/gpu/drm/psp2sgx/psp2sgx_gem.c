@@ -409,12 +409,25 @@ int psp2sgx_ioctl_bo_create(struct drm_device *drm, void *data,
 
 	/* the handle's open maps it into this file's address space */
 	err = drm_gem_handle_create(file, obj, &args->handle);
-	drm_gem_object_put(obj);
-	if (err)
+	if (err) {
+		drm_gem_object_put(obj);
 		return err;
+	}
 	mutex_lock(&bo->lock);
-	args->gpu_va = find_map(bo, pf->vm)->node.start;
+	{
+		struct psp2sgx_bo_map *map = find_map(bo, pf->vm);
+
+		if (map)
+			args->gpu_va = map->node.start;
+		else
+			err = -ENOENT;
+	}
 	mutex_unlock(&bo->lock);
+	drm_gem_object_put(obj);
+	if (err) {
+		drm_gem_handle_delete(file, args->handle);
+		return err;
+	}
 	return 0;
 }
 

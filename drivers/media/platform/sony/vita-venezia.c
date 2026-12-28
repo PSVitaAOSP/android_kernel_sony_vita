@@ -734,8 +734,6 @@ static long vnz_open_ioctl(struct vnz_dec *dec, void __user *arg)
 
 	if (copy_from_user(&op, arg, sizeof(op)))
 		return -EFAULT;
-	if (dec->codec)
-		return -EBUSY;
 	for (i = 0; i < ARRAY_SIZE(vnz_codecs); i++)
 		if (vnz_codecs[i].type == op.codec)
 			break;
@@ -747,13 +745,17 @@ static long vnz_open_ioctl(struct vnz_dec *dec, void __user *arg)
 	if (op.codec == VITA_VNZ_CODEC_AAC &&
 	    (op.info[0] > 1 || op.info[1] < 1 || op.info[1] > 2 || op.info[3] > 1))
 		return -EINVAL;
+	mutex_lock(&dec->vnz->lock);
+	if (dec->codec) {
+		mutex_unlock(&dec->vnz->lock);
+		return -EBUSY;
+	}
 	dec->codec = &vnz_codecs[i];
 	memcpy(dec->info, op.info, sizeof(dec->info));
-	mutex_lock(&dec->vnz->lock);
 	ret = vnz_dec_create(dec);
-	mutex_unlock(&dec->vnz->lock);
 	if (ret)
 		dec->codec = NULL;
+	mutex_unlock(&dec->vnz->lock);
 	return ret;
 }
 

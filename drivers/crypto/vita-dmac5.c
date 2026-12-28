@@ -749,6 +749,10 @@ static int dmac5_hash_import(struct ahash_request *req, const void *in)
 
 	memset(rctx, 0, sizeof(*rctx));
 	memcpy(&rctx->st, in, sizeof(rctx->st));
+	if (rctx->st.buf_len > DMAC5_BLOCK_SIZE) {
+		memset(rctx, 0, sizeof(*rctx));
+		return -EINVAL;
+	}
 	return 0;
 }
 

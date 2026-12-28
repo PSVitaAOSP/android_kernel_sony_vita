@@ -60,7 +60,7 @@
 #include "psp2sgx_drv.h"
 #include "psp2sgx_gem.h"
 
-#define CDRAM_CLEAR_CHUNK	SZ_1M	/* mapped at a time to zero an object */
+#define CDRAM_CLEAR_CHUNK	SZ_8M	/* cached WC window mapped to zero objects */
 /*
  * Top zone of CDRAM reserved for permanent GPU/display allocations (~16.25 MiB
  * SGX PB + ~3.5 MiB HDMI scanout) plus ~56 MiB of contiguous unfragmented room
@@ -73,7 +73,7 @@
 /* the device whose region psp2sgx_cdram_alloc() serves other drivers from */
 static struct psp2sgx_device *cdram_owner;
 
-/* 1 MiB cached WC mapping for cdram_clear() to avoid per-BO ioremap/TLB shootdowns */
+/* 8 MiB cached WC mapping for cdram_clear() to avoid per-MiB ioremap/TLB shootdowns */
 static DEFINE_MUTEX(cdram_clear_lock);
 static phys_addr_t cdram_clear_pa;
 static size_t cdram_clear_len;
@@ -164,16 +164,15 @@ static int cdram_clear(phys_addr_t pa, size_t size)
 
 	mutex_lock(&cdram_clear_lock);
 	while (size) {
-		phys_addr_t base = ALIGN_DOWN(pa, CDRAM_CLEAR_CHUNK);
-		size_t map_len = CDRAM_CLEAR_CHUNK;
-		size_t off, n;
+		size_t n;
 
-		if (region_end && base + map_len > region_end)
-			map_len = region_end - base;
-		off = pa - base;
-		n = min_t(size_t, size, map_len - off);
+		if (!cdram_clear_va || pa < cdram_clear_pa ||
+		    pa >= cdram_clear_pa + cdram_clear_len) {
+			phys_addr_t base = ALIGN_DOWN(pa, CDRAM_CLEAR_CHUNK);
+			size_t map_len = CDRAM_CLEAR_CHUNK;
 
-		if (!cdram_clear_va || cdram_clear_pa != base || cdram_clear_len < map_len) {
+			if (region_end && base + map_len > region_end)
+				map_len = region_end - base;
 			if (cdram_clear_va) {
 				iounmap(cdram_clear_va);
 				cdram_clear_va = NULL;
@@ -188,8 +187,9 @@ static int cdram_clear(phys_addr_t pa, size_t size)
 			cdram_clear_pa = base;
 			cdram_clear_len = map_len;
 		}
+		n = min_t(size_t, size, cdram_clear_pa + cdram_clear_len - pa);
 		/* WC memory is normal non-cacheable: memset uses 32-byte stmia bursts */
-		memset((void __force *)cdram_clear_va + off, 0, n);
+		memset((void __force *)cdram_clear_va + (pa - cdram_clear_pa), 0, n);
 		pa += n;
 		size -= n;
 	}
@@ -268,7 +268,11 @@ EXPORT_SYMBOL_GPL(psp2sgx_cdram_alloc);
 
 void psp2sgx_cdram_free(struct drm_mm_node *node)
 {
-	psp2sgx_cdram_unreserve(READ_ONCE(cdram_owner), node);
+	struct psp2sgx_device *sgx = READ_ONCE(cdram_owner);
+
+	if (!sgx)
+		return;
+	psp2sgx_cdram_unreserve(sgx, node);
 }
 EXPORT_SYMBOL_GPL(psp2sgx_cdram_free);
 

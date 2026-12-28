@@ -265,15 +265,17 @@ static int psp2sgx_probe(struct platform_device *pdev)
 
 	err = psp2sgx_devfreq_start(sgx);
 	if (err)
-		goto err_sched;
+		goto err_irq;
 	err = drm_dev_register(&sgx->drm, 0);
 	if (err) {
 		devm_devfreq_remove_device(dev, sgx->devfreq.devfreq);
-		goto err_sched;
+		goto err_irq;
 	}
 	device_create_file(dev, &dev_attr_memtrack);
 	return 0;
 
+err_irq:
+	devm_free_irq(dev, sgx->irq, sgx);
 err_sched:
 	psp2sgx_sched_fini(sgx);
 	psp2sgx_dir_slots_reset(sgx);
@@ -298,6 +300,7 @@ static void psp2sgx_remove(struct platform_device *pdev)
 	drm_dev_unregister(&sgx->drm);
 	/* no more samples of the GPU's registers before its power goes */
 	devm_devfreq_remove_device(sgx->dev, sgx->devfreq.devfreq);
+	devm_free_irq(sgx->dev, sgx->irq, sgx);
 	psp2sgx_sched_fini(sgx);
 	psp2sgx_dir_slots_reset(sgx);
 	psp2sgx_vm_put(sgx->current_vm);
@@ -305,7 +308,6 @@ static void psp2sgx_remove(struct platform_device *pdev)
 	psp2sgx_vm_put(sgx->ptla_vm);
 	sgx->ptla_vm = NULL;
 	psp2sgx_hw_power_off(sgx);
-	devm_free_irq(sgx->dev, sgx->irq, sgx);
 	psp2sgx_vm_put(sgx->kernel_vm);
 	psp2sgx_mk_fini(sgx);
 }

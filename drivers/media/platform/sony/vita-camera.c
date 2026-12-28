@@ -398,9 +398,12 @@ static void vita_cam_converted(void *ctx)
 
 	spin_lock(&cam->lock);
 	buf = cam->converting;
+	spin_unlock(&cam->lock);
+	if (buf)
+		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
+	spin_lock(&cam->lock);
 	cam->converting = NULL;
 	spin_unlock(&cam->lock);
-	vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
 	wake_up(&cam->converted);
 }
 
@@ -557,8 +560,18 @@ static void vita_cam_stop_streaming(struct vb2_queue *q)
 	spin_unlock_irqrestore(&cam->lock, flags);
 	/* IFTU2 takes well under a frame; its interrupt returns the buffer */
 	if (!wait_event_timeout(cam->converted, !READ_ONCE(cam->converting),
-				msecs_to_jiffies(100)))
+				msecs_to_jiffies(100))) {
+		struct vita_cam_buffer *orphan;
+
 		dev_warn(cam->dev, "IFTU2 did not finish\n");
+		vita_iftu2_abort(cam->iftu2);
+		spin_lock_irqsave(&cam->lock, flags);
+		orphan = cam->converting;
+		cam->converting = NULL;
+		spin_unlock_irqrestore(&cam->lock, flags);
+		if (orphan)
+			vb2_buffer_done(&orphan->vb.vb2_buf, VB2_BUF_STATE_ERROR);
+	}
 	disable_irq(port->irq);
 	vita_cam_power_off(port);
 	mutex_unlock(&cam->power_lock);

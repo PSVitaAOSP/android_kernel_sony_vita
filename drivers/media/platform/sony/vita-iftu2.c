@@ -58,6 +58,7 @@ static const u16 vita_iftu2_csc[] = {
 struct vita_iftu2 {
 	struct device *dev;
 	void __iomem *regs;
+	int irq;
 	spinlock_t lock;
 	bool busy;			/* under lock */
 	void (*done)(void *ctx);	/* the running job's; under lock */
@@ -168,21 +169,42 @@ static void vita_iftu2_run_done(void *ctx)
 	complete(ctx);
 }
 
+void vita_iftu2_abort(struct vita_iftu2 *iftu)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&iftu->lock, flags);
+	writel(0, iftu->regs + IFTU_INT_ENABLE);
+	writel(0, iftu->regs + IFTU_START);
+	writel(0, iftu->regs + IFTU_STATUS);
+	readl(iftu->regs + IFTU_STATUS);
+	iftu->busy = false;
+	iftu->done = NULL;
+	iftu->ctx = NULL;
+	spin_unlock_irqrestore(&iftu->lock, flags);
+	synchronize_irq(iftu->irq);
+	wake_up(&iftu->idle);
+}
+EXPORT_SYMBOL_GPL(vita_iftu2_abort);
+
 /* IFTU2 takes well under a frame: a job unfinished after 100 ms is an error */
 int vita_iftu2_run(struct vita_iftu2 *iftu, const struct vita_iftu2_job *job)
 {
+	struct completion run_done;
 	int ret;
 
+	init_completion(&run_done);
 	mutex_lock(&iftu->run_lock);
-	reinit_completion(&iftu->run_done);
-	while ((ret = vita_iftu2_start(iftu, job, vita_iftu2_run_done, &iftu->run_done)) == -EBUSY) {
+	while ((ret = vita_iftu2_start(iftu, job, vita_iftu2_run_done, &run_done)) == -EBUSY) {
 		if (!wait_event_timeout(iftu->idle, !READ_ONCE(iftu->busy), msecs_to_jiffies(100))) {
 			ret = -ETIMEDOUT;
 			break;
 		}
 	}
-	if (!ret && !wait_for_completion_timeout(&iftu->run_done, msecs_to_jiffies(100)))
+	if (!ret && !wait_for_completion_timeout(&run_done, msecs_to_jiffies(100))) {
+		vita_iftu2_abort(iftu);
 		ret = -ETIMEDOUT;
+	}
 	mutex_unlock(&iftu->run_lock);
 	if (ret)
 		dev_err(iftu->dev, "job from %#x (format %#x): %d\n", job->src[0], job->src_format,
@@ -200,13 +222,15 @@ static irqreturn_t vita_iftu2_irq(int irq, void *data)
 	iftu->last_status = readl(iftu->regs + IFTU_STATUS);
 	writel(0, iftu->regs + IFTU_STATUS);
 	spin_lock(&iftu->lock);
-	if (!iftu->busy) {
+	if (!iftu->busy || !iftu->done) {
 		spin_unlock(&iftu->lock);
 		return IRQ_NONE;
 	}
 	done = iftu->done;
 	ctx = iftu->ctx;
 	iftu->busy = false;
+	iftu->done = NULL;
+	iftu->ctx = NULL;
 	spin_unlock(&iftu->lock);
 	wake_up(&iftu->idle);
 	done(ctx);
@@ -302,6 +326,7 @@ static int vita_iftu2_probe(struct platform_device *pdev)
 	vita_iftu2_perv_set(gate + PERV_IFTU, 1, true);
 	vita_iftu2_perv_set(reset + PERV_IFTU, 1, false);
 	writel(0, iftu->regs + IFTU_STATUS);
+	iftu->irq = irq;
 	ret = devm_request_irq(dev, irq, vita_iftu2_irq, 0, dev_name(dev), iftu);
 	if (ret)
 		return ret;

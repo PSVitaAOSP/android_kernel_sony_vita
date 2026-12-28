@@ -276,7 +276,7 @@ struct vita_display {
 	int iftu_irq[2];
 	bool iftu_irq_enabled[2];
 	struct vita_iftu_irq_ctx iftu_irq_ctx[2];
-	struct work_struct iftu_recover_work;
+	struct delayed_work iftu_recover_work;
 	bool iftu_recover_oled;
 	bool iftu_recover_hdmi;
 	unsigned long iftu_last_recover_jiffies;
@@ -785,6 +785,11 @@ static irqreturn_t vita_iftu_irq(int irq, void *arg)
 	u32 status;
 	bool need_recover = false;
 	bool dump_now = false;
+	u32 d_status = 0, d_bank_live = 0, d_int_en = 0, d_period = 0;
+	u32 d_ctl = 0, d_merge = 0, d_sel0 = 0, d_sel1 = 0;
+	u32 d_dsi_sts = 0, d_dsi_line = 0;
+	u32 d_b0_blank = 0, d_b1_blank = 0, d_b0_paddr = 0, d_b1_paddr = 0;
+	u32 d_b0_out_wh = 0, d_b1_out_wh = 0;
 
 	spin_lock_irqsave(ctx->lock, flags);
 	status = readl(ctx->base + IFTU_INT_STATUS);
@@ -817,13 +822,31 @@ static irqreturn_t vita_iftu_irq(int irq, void *arg)
 		if (!ctx->first_err_dumped) {
 			ctx->first_err_dumped = true;
 			dump_now = true;
+			d_status = ctx->last_err_status;
+			d_bank_live = ctx->last_err_bank_live;
+			d_int_en = ctx->last_err_int_en;
+			d_period = ctx->last_err_period;
+			d_ctl = ctx->last_err_ctl;
+			d_merge = ctx->last_err_merge;
+			d_sel0 = ctx->last_err_sel0;
+			d_sel1 = ctx->last_err_sel1;
+			d_dsi_sts = ctx->last_err_dsi_sts;
+			d_dsi_line = ctx->last_err_dsi_line;
+			d_b0_blank = ctx->last_err_b0_blank;
+			d_b1_blank = ctx->last_err_b1_blank;
+			d_b0_paddr = ctx->last_err_b0_paddr;
+			d_b1_paddr = ctx->last_err_b1_paddr;
+			d_b0_out_wh = ctx->last_err_b0_out_wh;
+			d_b1_out_wh = ctx->last_err_b1_out_wh;
 		}
 	}
 	writel(0, ctx->base + IFTU_KICK);
 	writel(0, ctx->base + IFTU_INT_STATUS);
 	readl(ctx->base + IFTU_INT_STATUS);
 	mb();
-	if (status & ~0x108u) {
+	if (READ_ONCE(vd->suspending)) {
+		ctx->err_streak = 0;
+	} else if (status & ~0x108u) {
 		unsigned long now = jiffies;
 
 		if (ctx->last_err_jiffies &&
@@ -831,7 +854,7 @@ static irqreturn_t vita_iftu_irq(int irq, void *arg)
 			ctx->err_streak = 0;
 		ctx->last_err_jiffies = now;
 		ctx->err_streak++;
-		if (ctx->err_streak >= 3 && !READ_ONCE(vd->suspending)) {
+		if (ctx->err_streak >= 3) {
 			ctx->err_streak = 0;
 			if (ctx->is_hdmi)
 				WRITE_ONCE(vd->iftu_recover_hdmi, true);
@@ -847,19 +870,16 @@ static irqreturn_t vita_iftu_irq(int irq, void *arg)
 	if (dump_now)
 		dev_warn(vd->drm.dev,
 			 "%s: first err status=%#x live=%#x ie=%#x per=%#x ctl=%#x merge=%#x sel=%u/%u dsi_sts=%#x dsi_line=%u b0=%#x(bl=%u,%ux%u) b1=%#x(bl=%u,%ux%u)\n",
-			 ctx->name, ctx->last_err_status, ctx->last_err_bank_live,
-			 ctx->last_err_int_en, ctx->last_err_period, ctx->last_err_ctl,
-			 ctx->last_err_merge, ctx->last_err_sel0, ctx->last_err_sel1,
-			 ctx->last_err_dsi_sts, ((ctx->last_err_dsi_line >> 16) & 0x1fff) - 1,
-			 ctx->last_err_b0_paddr, ctx->last_err_b0_blank,
-			 ctx->last_err_b0_out_wh >> 16, ctx->last_err_b0_out_wh & 0xffff,
-			 ctx->last_err_b1_paddr, ctx->last_err_b1_blank,
-			 ctx->last_err_b1_out_wh >> 16, ctx->last_err_b1_out_wh & 0xffff);
+			 ctx->name, d_status, d_bank_live, d_int_en, d_period, d_ctl,
+			 d_merge, d_sel0, d_sel1, d_dsi_sts,
+			 ((d_dsi_line >> 16) & 0x1fff) - 1, d_b0_paddr, d_b0_blank,
+			 d_b0_out_wh >> 16, d_b0_out_wh & 0xffff, d_b1_paddr, d_b1_blank,
+			 d_b1_out_wh >> 16, d_b1_out_wh & 0xffff);
 	else if (status & ~0x108u)
 		dev_warn_ratelimited(vd->drm.dev, "%s: int status 0x%08x\n",
 				     ctx->name, status);
 	if (need_recover)
-		schedule_work(&vd->iftu_recover_work);
+		schedule_delayed_work(&vd->iftu_recover_work, 0);
 	return IRQ_HANDLED;
 }
 
@@ -1710,21 +1730,46 @@ static void vita_panel_off(struct vita_display *vd);
 
 static void vita_iftu_recover_work_fn(struct work_struct *work)
 {
-	struct vita_display *vd = container_of(work, struct vita_display, iftu_recover_work);
-	bool do_oled, do_hdmi;
+	struct vita_display *vd = container_of(to_delayed_work(work), struct vita_display,
+					       iftu_recover_work);
+	struct drm_device *drm = &vd->drm;
+	struct drm_modeset_acquire_ctx ctx;
+	unsigned long retry_delay = 0;
 	unsigned long flags;
+	bool do_oled = false, do_hdmi = false;
+	int ret;
 
-	if (READ_ONCE(vd->suspending))
+	if (READ_ONCE(vd->suspending)) {
+		WRITE_ONCE(vd->iftu_recover_oled, false);
+		WRITE_ONCE(vd->iftu_recover_hdmi, false);
 		return;
-	if (vd->iftu_last_recover_jiffies &&
-	    time_before(jiffies, vd->iftu_last_recover_jiffies + 2 * HZ))
+	}
+	if (!vd->bound)
 		return;
 
-	do_oled = xchg(&vd->iftu_recover_oled, false);
-	do_hdmi = xchg(&vd->iftu_recover_hdmi, false);
-	if (!do_oled && !do_hdmi)
-		return;
-	vd->iftu_last_recover_jiffies = jiffies;
+	/* Serialize head teardown/re-enable with atomic commits, HDMI hotplug, and suspend. */
+	DRM_MODESET_LOCK_ALL_BEGIN(drm, ctx, 0, ret);
+	do_oled = false;
+	do_hdmi = false;
+	retry_delay = 0;
+	if (READ_ONCE(vd->suspending)) {
+		WRITE_ONCE(vd->iftu_recover_oled, false);
+		WRITE_ONCE(vd->iftu_recover_hdmi, false);
+	} else if (READ_ONCE(vd->iftu_recover_oled) || READ_ONCE(vd->iftu_recover_hdmi)) {
+		unsigned long now = jiffies;
+
+		if (vd->iftu_last_recover_jiffies &&
+		    time_before(now, vd->iftu_last_recover_jiffies + 2 * HZ)) {
+			retry_delay = (vd->iftu_last_recover_jiffies + 2 * HZ) - now;
+			if (!retry_delay)
+				retry_delay = 1;
+		} else {
+			do_oled = xchg(&vd->iftu_recover_oled, false);
+			do_hdmi = xchg(&vd->iftu_recover_hdmi, false);
+			if (do_oled || do_hdmi)
+				vd->iftu_last_recover_jiffies = now;
+		}
+	}
 
 	if (do_oled && vd->head_up && !vd->tv) {
 		bool was_on = vd->panel_on;
@@ -1764,6 +1809,11 @@ static void vita_iftu_recover_work_fn(struct work_struct *work)
 	}
 	if (do_hdmi && vd->hdmi_head_up) {
 		dev_err(vd->drm.dev, "recovering wedged HDMI IFTU head\n");
+		/*
+		 * adv7511_bridge_atomic_enable() requires a full drm_atomic_commit state;
+		 * holding all modeset locks keeps bridge state changes serialized while
+		 * DSI1 keeps the same 720p59.94 mode across head re-init.
+		 */
 		vita_hdmi_head_disable(vd);
 		vita_hdmi_head_enable(vd);
 		spin_lock_irqsave(&vd->hdmi_lock, flags);
@@ -1776,6 +1826,10 @@ static void vita_iftu_recover_work_fn(struct work_struct *work)
 		WRITE_ONCE(vd->iftu_recover_hdmi, false);
 		spin_unlock_irqrestore(&vd->hdmi_lock, flags);
 	}
+	DRM_MODESET_LOCK_ALL_END(drm, ctx, ret);
+
+	if (retry_delay && !READ_ONCE(vd->suspending))
+		schedule_delayed_work(&vd->iftu_recover_work, retry_delay);
 }
 
 /* SceLcd's display off: the script, then the backlight's work item to 0 */
@@ -3359,7 +3413,7 @@ static int vita_display_probe(struct platform_device *pdev)
 	spin_lock_init(&vd->hdmi_lock);
 	INIT_DELAYED_WORK(&vd->hdmi_work, vita_hdmi_work);
 	INIT_WORK(&vd->bind_work, vita_display_bind_work);
-	INIT_WORK(&vd->iftu_recover_work, vita_iftu_recover_work_fn);
+	INIT_DELAYED_WORK(&vd->iftu_recover_work, vita_iftu_recover_work_fn);
 	if (vd->tv && !of_graph_is_present(dev->of_node))
 		return dev_err_probe(dev, -EINVAL, "the PS TV needs its HDMI bridge on port 1\n");
 	if (!vd->tv && of_graph_is_present(dev->of_node) &&
@@ -3424,7 +3478,7 @@ static void vita_display_remove(struct platform_device *pdev)
 	struct vita_display *vd = platform_get_drvdata(pdev);
 
 	cancel_work_sync(&vd->bind_work);
-	cancel_work_sync(&vd->iftu_recover_work);
+	cancel_delayed_work_sync(&vd->iftu_recover_work);
 	if (!vd->bound)
 		return;
 	drm_dev_unplug(&vd->drm);
@@ -3440,7 +3494,7 @@ static int vita_display_suspend(struct device *dev)
 	if (!vd->bound)
 		return 0;
 	vd->suspending = true;
-	cancel_work_sync(&vd->iftu_recover_work);
+	cancel_delayed_work_sync(&vd->iftu_recover_work);
 	ret = drm_mode_config_helper_suspend(&vd->drm);
 	if (ret) {
 		vd->suspending = false;

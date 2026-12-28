@@ -33,5 +33,6 @@ struct vita_iftu2 *devm_vita_iftu2_get(struct device *dev);
 int vita_iftu2_start(struct vita_iftu2 *iftu, const struct vita_iftu2_job *job,
 		     void (*done)(void *ctx), void *ctx);
 int vita_iftu2_run(struct vita_iftu2 *iftu, const struct vita_iftu2_job *job);
+void vita_iftu2_abort(struct vita_iftu2 *iftu);
 
 #endif

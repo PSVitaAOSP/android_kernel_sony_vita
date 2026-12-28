@@ -100,6 +100,7 @@ static int psp2sgx_open(struct drm_device *drm, struct drm_file *file)
 	pf = kzalloc(sizeof(*pf), GFP_KERNEL);
 	if (!pf)
 		return -ENOMEM;
+	mutex_init(&pf->build_lock);
 	pf->vm = psp2sgx_vm_create(sgx);
 	if (IS_ERR(pf->vm)) {
 		err = PTR_ERR(pf->vm);
@@ -125,6 +126,7 @@ static void psp2sgx_postclose(struct drm_device *drm, struct drm_file *file)
 	struct psp2sgx_file *pf = file->driver_priv;
 
 	drm_sched_entity_destroy(&pf->entity);
+	kvfree(pf->build_steps);
 	psp2sgx_vm_evict(sgx, pf->vm);
 	psp2sgx_vm_put(pf->vm);
 	kfree(pf);

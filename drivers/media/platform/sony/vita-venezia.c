@@ -342,6 +342,14 @@ struct vnz_avcenc {
 	u32 yuv_slot_size;
 };
 
+#define VNZ_JPEG_POOL_MAX	(2u << 20)	/* cache coherent DMA buffers up to 2 MiB per fd */
+
+struct vnz_jpeg_buf {
+	void *va;
+	dma_addr_t pa;
+	u32 size;
+};
+
 struct vnz_dec {
 	struct vita_venezia *vnz;
 	const struct vnz_codec *codec;
@@ -351,6 +359,9 @@ struct vnz_dec {
 	u32 mem, mem_size;
 	bool open;
 	struct vnz_avcenc *avc;
+	struct mutex jpeg_lock;
+	struct vnz_jpeg_buf jpeg_in;
+	struct vnz_jpeg_buf jpeg_out;
 };
 
 static irqreturn_t vnz_irq(int irq, void *data)
@@ -816,13 +827,47 @@ out:
 	return ret;
 }
 
+static void vnz_jpeg_buf_free(struct device *dev, struct vnz_jpeg_buf *b)
+{
+	if (b->va) {
+		dma_free_coherent(dev, b->size, b->va, b->pa);
+		b->va = NULL;
+		b->pa = 0;
+		b->size = 0;
+	}
+}
+
+static int vnz_jpeg_buf_get(struct device *dev, struct vnz_jpeg_buf *slot,
+			    u32 need, void **va, dma_addr_t *pa, bool *ephemeral)
+{
+	if (need <= VNZ_JPEG_POOL_MAX) {
+		if (slot->size < need) {
+			vnz_jpeg_buf_free(dev, slot);
+			slot->va = dma_alloc_coherent(dev, need, &slot->pa, GFP_KERNEL);
+			if (!slot->va)
+				return -ENOMEM;
+			slot->size = need;
+		}
+		*va = slot->va;
+		*pa = slot->pa;
+		*ephemeral = false;
+		return 0;
+	}
+	*va = dma_alloc_coherent(dev, need, pa, GFP_KERNEL);
+	if (!*va)
+		return -ENOMEM;
+	*ephemeral = true;
+	return 0;
+}
+
 /* Venezia hardware JPEG decode (cmd 0x1c0: avcodec.c:11097-11109) */
 static long vnz_jpeg_decode_ioctl(struct vnz_dec *dec, void __user *arg)
 {
 	struct vita_venezia *vnz = dec->vnz;
 	struct vita_vnz_jpeg_decode req;
 	void *in_va = NULL, *out_va = NULL;
-	dma_addr_t in_pa, out_pa;
+	dma_addr_t in_pa = 0, out_pa = 0;
+	bool in_eph = false, out_eph = false;
 	u32 blk[10] = {};
 	u32 result = 0;
 	u32 in_alloc, out_alloc;
@@ -841,12 +886,14 @@ static long vnz_jpeg_decode_ioctl(struct vnz_dec *dec, void __user *arg)
 
 	in_alloc = ALIGN(req.in_size, 256);
 	out_alloc = ALIGN(req.out_size, 256);
-	in_va = dma_alloc_coherent(vnz->dev, in_alloc, &in_pa, GFP_KERNEL);
-	out_va = dma_alloc_coherent(vnz->dev, out_alloc, &out_pa, GFP_KERNEL);
-	if (!in_va || !out_va) {
-		ret = -ENOMEM;
+
+	mutex_lock(&dec->jpeg_lock);
+	ret = vnz_jpeg_buf_get(vnz->dev, &dec->jpeg_in, in_alloc, &in_va, &in_pa, &in_eph);
+	if (ret)
 		goto err_free;
-	}
+	ret = vnz_jpeg_buf_get(vnz->dev, &dec->jpeg_out, out_alloc, &out_va, &out_pa, &out_eph);
+	if (ret)
+		goto err_free;
 	if (copy_from_user(in_va, u64_to_user_ptr(req.in_buf), req.in_size)) {
 		ret = -EFAULT;
 		goto err_free;
@@ -892,10 +939,11 @@ err_unlock:
 	ret = copy_to_user(arg, &req, sizeof(req)) ? -EFAULT : 0;
 
 err_free:
-	if (out_va)
+	if (out_eph && out_va)
 		dma_free_coherent(vnz->dev, out_alloc, out_va, out_pa);
-	if (in_va)
+	if (in_eph && in_va)
 		dma_free_coherent(vnz->dev, in_alloc, in_va, in_pa);
+	mutex_unlock(&dec->jpeg_lock);
 	return ret;
 }
 
@@ -905,7 +953,8 @@ static long vnz_jpeg_encode_ioctl(struct vnz_dec *dec, void __user *arg)
 	struct vita_venezia *vnz = dec->vnz;
 	struct vita_vnz_jpeg_encode req;
 	void *in_va = NULL, *out_va = NULL;
-	dma_addr_t in_pa, out_pa;
+	dma_addr_t in_pa = 0, out_pa = 0;
+	bool in_eph = false, out_eph = false;
 	u8 ctx[0x180] = {};
 	u32 result = 0;
 	u32 in_alloc, out_cap;
@@ -924,12 +973,14 @@ static long vnz_jpeg_encode_ioctl(struct vnz_dec *dec, void __user *arg)
 
 	in_alloc = ALIGN(req.in_size, 256);
 	out_cap = round_down(req.out_size, 256);
-	in_va = dma_alloc_coherent(vnz->dev, in_alloc, &in_pa, GFP_KERNEL);
-	out_va = dma_alloc_coherent(vnz->dev, out_cap, &out_pa, GFP_KERNEL);
-	if (!in_va || !out_va) {
-		ret = -ENOMEM;
+
+	mutex_lock(&dec->jpeg_lock);
+	ret = vnz_jpeg_buf_get(vnz->dev, &dec->jpeg_in, in_alloc, &in_va, &in_pa, &in_eph);
+	if (ret)
 		goto err_free;
-	}
+	ret = vnz_jpeg_buf_get(vnz->dev, &dec->jpeg_out, out_cap, &out_va, &out_pa, &out_eph);
+	if (ret)
+		goto err_free;
 	if (copy_from_user(in_va, u64_to_user_ptr(req.in_buf), req.in_size)) {
 		ret = -EFAULT;
 		goto err_free;
@@ -976,10 +1027,11 @@ err_unlock:
 	ret = copy_to_user(arg, &req, sizeof(req)) ? -EFAULT : 0;
 
 err_free:
-	if (out_va)
+	if (out_eph && out_va)
 		dma_free_coherent(vnz->dev, out_cap, out_va, out_pa);
-	if (in_va)
+	if (in_eph && in_va)
 		dma_free_coherent(vnz->dev, in_alloc, in_va, in_pa);
+	mutex_unlock(&dec->jpeg_lock);
 	return ret;
 }
 
@@ -1627,6 +1679,7 @@ static int vnz_fopen(struct inode *inode, struct file *file)
 	if (!dec)
 		return -ENOMEM;
 	dec->vnz = vnz;
+	mutex_init(&dec->jpeg_lock);
 	mutex_lock(&vnz->lock);
 	vnz->open_fds++;
 	mutex_unlock(&vnz->lock);
@@ -1645,6 +1698,8 @@ static int vnz_release(struct inode *inode, struct file *file)
 	if (vnz->open_fds && --vnz->open_fds == 0)
 		vnz_stop(vnz);
 	mutex_unlock(&vnz->lock);
+	vnz_jpeg_buf_free(vnz->dev, &dec->jpeg_out);
+	vnz_jpeg_buf_free(vnz->dev, &dec->jpeg_in);
 	kfree(dec);
 	return 0;
 }

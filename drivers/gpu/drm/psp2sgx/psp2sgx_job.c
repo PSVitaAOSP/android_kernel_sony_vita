@@ -581,14 +581,15 @@ static int build_render(struct job_build *b,
  * address space: what the process has not mapped faults like a render's
  * access.
  */
-static int build_transfer(struct psp2sgx_job *job, const u32 *words, u32 nr_cmds)
+static int build_transfer(struct psp2sgx_job *job, struct psp2sgx_step *steps,
+			  const u32 *words, u32 nr_cmds)
 {
 	struct job_build b = { .job = job };
 	u32 i;
 
 	job->transfer = true;
 	job->max_steps = nr_cmds + 8;
-	job->steps = job->sgx->build_steps;
+	job->steps = steps;
 	/* a completion left set would end the wait at once (Sony clears it first) */
 	write_reg(&b, SGX_MASTER_EVENT_HOST_CLEAR, SGX_EVENT_TWOD_COMPLETE);
 	write_reg(&b, SGX_MASTER_CLKGATECTL2, SGX_MASTER_CLKGATECTL2_PTLA_ON);
@@ -604,17 +605,17 @@ static int build_transfer(struct psp2sgx_job *job, const u32 *words, u32 nr_cmds
 	return b.err;
 }
 
-static int build_steps(struct psp2sgx_job *job, const struct drm_psp2sgx_submit *args,
-		       const void *cmds)
+static int build_steps(struct psp2sgx_job *job, struct psp2sgx_step *steps,
+		       const struct drm_psp2sgx_submit *args, const void *cmds)
 {
 	struct job_build b = { .job = job };
 	int err;
 
 	if (args->type == PSP2SGX_JOB_TRANSFER)
-		return build_transfer(job, cmds, args->nr_cmds);
+		return build_transfer(job, steps, cmds, args->nr_cmds);
 	/* room for a render's clears in every core and what the kernel adds; more fails */
 	job->max_steps = args->nr_cmds * 2 + 64 * (PSP2SGX_NUM_CORES + 2);
-	job->steps = job->sgx->build_steps;
+	job->steps = steps;
 
 	job->nr_variants = 0;
 	err = build_render(&b, cmds, args->nr_cmds);
@@ -1915,19 +1916,17 @@ static bool mk_irq_hard(struct psp2sgx_device *sgx)
 		while ((job = list_first_entry_or_null(&sgx->mk_jobs, struct psp2sgx_job,
 						       mk_link)) &&
 		       (s32)(done - job->mk_count) >= 0) {
-			if (stats) {
-				u32 us = ktime_us_delta(ktime_get(), job->started);
+			if (unlikely(stats)) {
+				ktime_t now = ktime_get();
+				u32 us = ktime_us_delta(now, job->started);
+				struct psp2sgx_trace_entry *te =
+					&sgx->trace[job->trace_idx & (PSP2SGX_TRACE_SIZE - 1)];
 
 				sgx->job_time.jobs++;
 				sgx->job_time.sum_us += us;
 				sgx->job_time.max_us = max(sgx->job_time.max_us, us);
-			}
-			{
-				struct psp2sgx_trace_entry *te =
-					&sgx->trace[job->trace_idx & (PSP2SGX_TRACE_SIZE - 1)];
-
 				if (te->mk_count == job->mk_count)
-					te->done_kt = ktime_get();
+					te->done_kt = now;
 			}
 			dma_fence_signal_locked(job->done);
 			list_del_init(&job->mk_link);
@@ -2142,7 +2141,7 @@ static int mk_publish(struct psp2sgx_job *job, struct dma_fence *fence)
 		job->mk_count = ++sgx->mk_end;
 		job->mk_count3 = ++sgx->mk_end3;
 		job->started = ktime_get();
-		{
+		if (unlikely(stats)) {
 			u32 tidx = sgx->trace_head++;
 			struct psp2sgx_trace_entry *te = &sgx->trace[tidx & (PSP2SGX_TRACE_SIZE - 1)];
 
@@ -2169,7 +2168,7 @@ static int mk_publish(struct psp2sgx_job *job, struct dma_fence *fence)
 		wmb();
 		WRITE_ONCE(st[SGX_MK_END3], sgx->mk_end3);
 		WRITE_ONCE(st[SGX_MK_END], sgx->mk_end);
-		if (mk_kick_locked(sgx, true) && was_busy)
+		if (mk_kick_locked(sgx, true) && was_busy && unlikely(stats))
 			sgx->trace[job->trace_idx & (PSP2SGX_TRACE_SIZE - 1)].flags |= (1u << 6);
 		spin_unlock_irqrestore(&sgx->fence_lock, flags);
 		return 0;
@@ -2259,7 +2258,7 @@ static int mk_publish(struct psp2sgx_job *job, struct dma_fence *fence)
 		job->mk_count = ++sgx->mk_end;
 		job->mk_count3 = 0;
 		job->started = ktime_get();
-		{
+		if (unlikely(stats)) {
 			u32 tidx = sgx->trace_head++;
 			struct psp2sgx_trace_entry *te = &sgx->trace[tidx & (PSP2SGX_TRACE_SIZE - 1)];
 
@@ -2449,11 +2448,9 @@ static void mk_jobs_fini(struct psp2sgx_device *sgx)
 	mk_shapes_free(sgx);
 	kvfree(sgx->mk_scratch);
 	kvfree(sgx->mk_list);
-	kvfree(sgx->build_steps);
 	kvfree(sgx->build_ops);
 	sgx->mk_scratch = NULL;
 	sgx->mk_list = NULL;
-	sgx->build_steps = NULL;
 	sgx->build_ops = NULL;
 }
 
@@ -2465,10 +2462,9 @@ static int mk_jobs_init(struct psp2sgx_device *sgx)
 	sgx->mk_scratch = kvmalloc_array(MK_SCRATCH, sizeof(u64), GFP_KERNEL);
 	sgx->mk_list = kvmalloc_array(MK_LIST_MAX, sizeof(*sgx->mk_list), GFP_KERNEL);
 	mutex_init(&sgx->build_lock);
-	sgx->build_steps = kvmalloc_array(BUILD_STEPS_MAX, sizeof(*sgx->build_steps), GFP_KERNEL);
 	sgx->build_ops = kvmalloc_array(MK_BODY_MAX(BUILD_STEPS_MAX), sizeof(*sgx->build_ops),
 					GFP_KERNEL);
-	if (!sgx->mk_scratch || !sgx->mk_list || !sgx->build_steps || !sgx->build_ops) {
+	if (!sgx->mk_scratch || !sgx->mk_list || !sgx->build_ops) {
 		mk_jobs_fini(sgx);
 		return -ENOMEM;
 	}
@@ -2928,19 +2924,34 @@ int psp2sgx_ioctl_submit(struct drm_device *drm, void *data,
 	job->vm = psp2sgx_vm_get(pf->vm);
 	job->pid = get_task_pid(current, PIDTYPE_TGID);
 	get_task_comm(job->comm, current->group_leader);
-	job->submitted = ktime_get();
+	if (unlikely(stats))
+		job->submitted = ktime_get();
 	job->has_in_fence = (args->flags & PSP2SGX_SUBMIT_FENCE_FD_IN) != 0;
 	job->ta_wait_3d = (args->flags & PSP2SGX_SUBMIT_WAIT_3D) != 0;
 
 	INIT_LIST_HEAD(&job->mk_link);
-	mutex_lock(&sgx->build_lock);
-	err = build_steps(job, args, cmds);
-	if (!err)
+	mutex_lock(&pf->build_lock);
+	if (!pf->build_steps) {
+		pf->build_steps = kvmalloc_array(BUILD_STEPS_MAX,
+						 sizeof(*pf->build_steps),
+						 GFP_KERNEL);
+		if (!pf->build_steps) {
+			mutex_unlock(&pf->build_lock);
+			kfree(cmds);
+			err = -ENOMEM;
+			goto err_free;
+		}
+	}
+	err = build_steps(job, pf->build_steps, args, cmds);
+	if (!err) {
+		mutex_lock(&sgx->build_lock);
 		err = mk_body(job);
-	if (!err)
-		err = mk_body_split(job);
-	job->steps = NULL;		/* the device's, until the next submit */
-	mutex_unlock(&sgx->build_lock);
+		if (!err)
+			err = mk_body_split(job);
+		mutex_unlock(&sgx->build_lock);
+	}
+	job->steps = NULL;		/* pf's scratch, until the next submit */
+	mutex_unlock(&pf->build_lock);
 	kfree(cmds);
 	if (err)
 		goto err_free;

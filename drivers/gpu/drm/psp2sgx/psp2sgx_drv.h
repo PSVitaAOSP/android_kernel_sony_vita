@@ -172,12 +172,12 @@ struct psp2sgx_device {
 	u64 *mk_scratch;		/* a list's code before it is copied in */
 	struct psp2sgx_mk_op *mk_list;	/* the list run_job puts together */
 	/*
-	 * A submit's steps and ops while it builds them (build_lock), at their
-	 * largest: a job keeps a copy of its ops alone, so no submit asks for
-	 * the high-order or vmalloc'd arrays that went into direct reclaim
+	 * A submit's ops while mk_body builds them (build_lock), at their
+	 * largest: steps are built per-fd under pf->build_lock, and a job keeps
+	 * a copy of its ops alone, so no submit asks for high-order/vmalloc'd
+	 * scratch arrays that went into direct reclaim.
 	 */
 	struct mutex build_lock;
-	struct psp2sgx_step *build_steps;
 	struct psp2sgx_mk_op *build_ops;
 	struct psp2sgx_mk_shape *mk_slot_shape[SGX_MK_JOBS_MAX];	/* diagnostics */
 	struct psp2sgx_mk_shape *mk_slot_shape3[SGX_MK_JOBS_MAX];	/* diagnostics */
@@ -253,6 +253,8 @@ struct psp2sgx_vm {
 struct psp2sgx_file {
 	struct psp2sgx_vm *vm;
 	struct drm_sched_entity entity;
+	struct mutex build_lock;
+	struct psp2sgx_step *build_steps;
 };
 
 /* psp2sgx_hw.c */

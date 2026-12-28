@@ -126,6 +126,7 @@
 #define DSI_START		0x000
 #define DSI_VTOTAL		0x00c
 #define DSI_BUSY		0x048
+#define DSI_LINE		0x04c
 #define DSI_INT_STATUS		0x050
 #define DSI_INT_ENABLE		0x054
 #define DSI_INT_VBLANK		BIT(1)
@@ -220,10 +221,31 @@ struct vita_display;
 struct vita_iftu_irq_ctx {
 	struct vita_display *vd;
 	void __iomem *base;
+	void __iomem *ctl;
+	void __iomem *dsi;
 	spinlock_t *lock;
 	const char *name;
 	u32 err_streak;
+	u32 err_total;
+	unsigned long last_err_jiffies;
 	bool is_hdmi;
+	bool first_err_dumped;
+	u32 last_err_status;
+	u32 last_err_bank_live;
+	u32 last_err_int_en;
+	u32 last_err_period;
+	u32 last_err_ctl;
+	u32 last_err_merge;
+	u32 last_err_sel0;
+	u32 last_err_sel1;
+	u32 last_err_dsi_sts;
+	u32 last_err_dsi_line;
+	u32 last_err_b0_blank;
+	u32 last_err_b1_blank;
+	u32 last_err_b0_paddr;
+	u32 last_err_b1_paddr;
+	u32 last_err_b0_out_wh;
+	u32 last_err_b1_out_wh;
 };
 
 struct vita_display {
@@ -762,14 +784,52 @@ static irqreturn_t vita_iftu_irq(int irq, void *arg)
 	unsigned long flags;
 	u32 status;
 	bool need_recover = false;
+	bool dump_now = false;
 
 	spin_lock_irqsave(ctx->lock, flags);
 	status = readl(ctx->base + IFTU_INT_STATUS);
+	if (status & ~0x108u) {
+		ctx->err_total++;
+		ctx->last_err_status = status;
+		ctx->last_err_bank_live = readl(ctx->base + IFTU_BANK_LIVE);
+		ctx->last_err_int_en = readl(ctx->base + IFTU_INT_ENABLE);
+		ctx->last_err_period = readl(ctx->base + IFTU_PERIOD);
+		ctx->last_err_b0_blank = readl(ctx->base + IFTU_BANK(0) + BANK_BLANK);
+		ctx->last_err_b1_blank = readl(ctx->base + IFTU_BANK(1) + BANK_BLANK);
+		ctx->last_err_b0_paddr = readl(ctx->base + IFTU_BANK(0) + BANK_PADDR);
+		ctx->last_err_b1_paddr = readl(ctx->base + IFTU_BANK(1) + BANK_PADDR);
+		ctx->last_err_b0_out_wh =
+			(readl(ctx->base + IFTU_BANK(0) + BANK_OUT_WIDTH) << 16) |
+			(readl(ctx->base + IFTU_BANK(0) + BANK_OUT_HEIGHT) & 0xffff);
+		ctx->last_err_b1_out_wh =
+			(readl(ctx->base + IFTU_BANK(1) + BANK_OUT_WIDTH) << 16) |
+			(readl(ctx->base + IFTU_BANK(1) + BANK_OUT_HEIGHT) & 0xffff);
+		if (ctx->ctl) {
+			ctx->last_err_ctl = readl(ctx->ctl + IFTUC_CONTROL);
+			ctx->last_err_merge = readl(ctx->ctl + IFTUC_MERGE);
+			ctx->last_err_sel0 = readl(ctx->ctl + IFTUC_SELECT(PLANE_A));
+			ctx->last_err_sel1 = readl(ctx->ctl + IFTUC_SELECT(PLANE_B));
+		}
+		if (ctx->dsi) {
+			ctx->last_err_dsi_sts = readl(ctx->dsi + DSI_INT_STATUS);
+			ctx->last_err_dsi_line = readl(ctx->dsi + DSI_LINE);
+		}
+		if (!ctx->first_err_dumped) {
+			ctx->first_err_dumped = true;
+			dump_now = true;
+		}
+	}
 	writel(0, ctx->base + IFTU_KICK);
 	writel(0, ctx->base + IFTU_INT_STATUS);
 	readl(ctx->base + IFTU_INT_STATUS);
 	mb();
 	if (status & ~0x108u) {
+		unsigned long now = jiffies;
+
+		if (ctx->last_err_jiffies &&
+		    time_after(now, ctx->last_err_jiffies + msecs_to_jiffies(200)))
+			ctx->err_streak = 0;
+		ctx->last_err_jiffies = now;
 		ctx->err_streak++;
 		if (ctx->err_streak >= 3 && !READ_ONCE(vd->suspending)) {
 			ctx->err_streak = 0;
@@ -784,7 +844,18 @@ static irqreturn_t vita_iftu_irq(int irq, void *arg)
 	}
 	spin_unlock_irqrestore(ctx->lock, flags);
 
-	if (status & ~0x108u)
+	if (dump_now)
+		dev_warn(vd->drm.dev,
+			 "%s: first err status=%#x live=%#x ie=%#x per=%#x ctl=%#x merge=%#x sel=%u/%u dsi_sts=%#x dsi_line=%u b0=%#x(bl=%u,%ux%u) b1=%#x(bl=%u,%ux%u)\n",
+			 ctx->name, ctx->last_err_status, ctx->last_err_bank_live,
+			 ctx->last_err_int_en, ctx->last_err_period, ctx->last_err_ctl,
+			 ctx->last_err_merge, ctx->last_err_sel0, ctx->last_err_sel1,
+			 ctx->last_err_dsi_sts, ((ctx->last_err_dsi_line >> 16) & 0x1fff) - 1,
+			 ctx->last_err_b0_paddr, ctx->last_err_b0_blank,
+			 ctx->last_err_b0_out_wh >> 16, ctx->last_err_b0_out_wh & 0xffff,
+			 ctx->last_err_b1_paddr, ctx->last_err_b1_blank,
+			 ctx->last_err_b1_out_wh >> 16, ctx->last_err_b1_out_wh & 0xffff);
+	else if (status & ~0x108u)
 		dev_warn_ratelimited(vd->drm.dev, "%s: int status 0x%08x\n",
 				     ctx->name, status);
 	if (need_recover)
@@ -1635,6 +1706,8 @@ static void vita_panel_on(struct vita_display *vd)
 	mutex_unlock(&vd->panel_lock);
 }
 
+static void vita_panel_off(struct vita_display *vd);
+
 static void vita_iftu_recover_work_fn(struct work_struct *work)
 {
 	struct vita_display *vd = container_of(work, struct vita_display, iftu_recover_work);
@@ -1654,30 +1727,54 @@ static void vita_iftu_recover_work_fn(struct work_struct *work)
 	vd->iftu_last_recover_jiffies = jiffies;
 
 	if (do_oled && vd->head_up && !vd->tv) {
+		bool was_on = vd->panel_on;
+
 		dev_err(vd->drm.dev, "recovering wedged OLED IFTU head\n");
+		if (was_on)
+			vita_panel_off(vd);
 		vita_head_disable(vd);
 		vita_head_enable(vd);
 		spin_lock_irqsave(&vd->iftu_lock, flags);
-		if (vd->scan.paddr[0])
+		if (vd->scan.paddr[0]) {
+			u32 dw = vd->scan.dst_w ? vd->scan.dst_w : OLED_WIDTH;
+			u32 dh = vd->scan.dst_h ? vd->scan.dst_h : OLED_HEIGHT;
 			vita_iftu_flip_bank(vd->iftu[PLANE_A], vd->iftuc, PLANE_A,
 					    &vd->last_bank[PLANE_A], &vd->scan,
-					    OLED_WIDTH, OLED_HEIGHT, 0x10000, 0x10000);
-		if (vd->scan_b.paddr[0])
+					    OLED_WIDTH, OLED_HEIGHT,
+					    vita_iftu_step(vd->scan.width, dw),
+					    vita_iftu_step(vd->scan.height, dh));
+		}
+		if (vd->scan_b.paddr[0]) {
+			u32 dw = vd->scan_b.dst_w ? vd->scan_b.dst_w : OLED_WIDTH;
+			u32 dh = vd->scan_b.dst_h ? vd->scan_b.dst_h : OLED_HEIGHT;
 			vita_iftu_flip_bank(vd->iftu[PLANE_B], vd->iftuc, PLANE_B,
 					    &vd->last_bank[PLANE_B], &vd->scan_b,
-					    OLED_WIDTH, OLED_HEIGHT, 0x10000, 0x10000);
+					    OLED_WIDTH, OLED_HEIGHT,
+					    vita_iftu_step(vd->scan_b.width, dw),
+					    vita_iftu_step(vd->scan_b.height, dh));
+		}
+		spin_unlock_irqrestore(&vd->iftu_lock, flags);
+		if (was_on)
+			vita_panel_on(vd);
+		spin_lock_irqsave(&vd->iftu_lock, flags);
+		vd->iftu_irq_ctx[PLANE_A].err_streak = 0;
+		vd->iftu_irq_ctx[PLANE_B].err_streak = 0;
+		WRITE_ONCE(vd->iftu_recover_oled, false);
 		spin_unlock_irqrestore(&vd->iftu_lock, flags);
 	}
 	if (do_hdmi && vd->hdmi_head_up) {
 		dev_err(vd->drm.dev, "recovering wedged HDMI IFTU head\n");
 		vita_hdmi_head_disable(vd);
 		vita_hdmi_head_enable(vd);
+		spin_lock_irqsave(&vd->hdmi_lock, flags);
 		if (!vd->tv) {
-			spin_lock_irqsave(&vd->hdmi_lock, flags);
 			vita_hdmi_show(vd, vd->hdmi_on);
 			vita_hdmi_show_b(vd, vd->hdmi_on);
-			spin_unlock_irqrestore(&vd->hdmi_lock, flags);
 		}
+		vd->hdmi_iftu_irq_ctx[PLANE_A].err_streak = 0;
+		vd->hdmi_iftu_irq_ctx[PLANE_B].err_streak = 0;
+		WRITE_ONCE(vd->iftu_recover_hdmi, false);
+		spin_unlock_irqrestore(&vd->hdmi_lock, flags);
 	}
 }
 
@@ -3051,6 +3148,8 @@ static int vita_iftu_request_irqs(struct vita_display *vd)
 				continue;
 			vd->iftu_irq_ctx[i].vd = vd;
 			vd->iftu_irq_ctx[i].base = vd->iftu[i];
+			vd->iftu_irq_ctx[i].ctl = vd->iftuc;
+			vd->iftu_irq_ctx[i].dsi = vd->dsi;
 			vd->iftu_irq_ctx[i].lock = &vd->iftu_lock;
 			vd->iftu_irq_ctx[i].name = names[i];
 			vd->iftu_irq_ctx[i].err_streak = 0;
@@ -3083,6 +3182,8 @@ static int vita_iftu_request_irqs(struct vita_display *vd)
 				continue;
 			vd->hdmi_iftu_irq_ctx[i].vd = vd;
 			vd->hdmi_iftu_irq_ctx[i].base = bases[i];
+			vd->hdmi_iftu_irq_ctx[i].ctl = vd->hdmi_iftuc;
+			vd->hdmi_iftu_irq_ctx[i].dsi = vd->hdmi_dsi;
 			vd->hdmi_iftu_irq_ctx[i].lock = &vd->hdmi_lock;
 			vd->hdmi_iftu_irq_ctx[i].name = hdmi_names[i];
 			vd->hdmi_iftu_irq_ctx[i].err_streak = 0;

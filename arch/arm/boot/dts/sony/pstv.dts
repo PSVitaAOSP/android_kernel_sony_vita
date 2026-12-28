@@ -139,7 +139,11 @@
 	status = "okay";
 };
 
-/* No battery in the PlayStation TV */
+/* No battery, front touchscreen or rear touchpad in the PlayStation TV */
 &syscon_battery {
+	status = "disabled";
+};
+
+&syscon_ts {
 	status = "disabled";
 };

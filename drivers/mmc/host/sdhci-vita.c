@@ -62,7 +62,8 @@ static const struct sdhci_pltfm_data sdhci_vita_pdata = {
 	.ops	= &sdhci_vita_ops,
 	/* SceSdif ends a chain on its last transfer descriptor, not a nop */
 	.quirks	= SDHCI_QUIRK_NO_ENDATTR_IN_NOPDESC |
-		  SDHCI_QUIRK_CAP_CLOCK_BASE_BROKEN,
+		  SDHCI_QUIRK_CAP_CLOCK_BASE_BROKEN |
+		  SDHCI_QUIRK_MULTIBLOCK_READ_ACMD12,
 	/* a suspend resets the hosts; the Wi-Fi/Bluetooth module keeps its power */
 	.quirks2 = SDHCI_QUIRK2_NO_1_8_V | SDHCI_QUIRK2_HOST_OFF_CARD_ON,
 };

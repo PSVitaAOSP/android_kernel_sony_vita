@@ -67,7 +67,7 @@
 					compatible = "android,vendor";
 					dev = "/dev/block/platform/disks/by-name/vendor";
 					type = "f2fs";
-					mnt_flags = "ro";
+					mnt_flags = "ro,norecovery,noatime,nodiratime";
 					fsmgr_flags = "wait";
 				};
 			};

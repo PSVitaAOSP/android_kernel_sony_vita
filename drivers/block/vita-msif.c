@@ -267,6 +267,7 @@ struct vita_msif {
 	struct vita_msif_disk *disks;
 	unsigned int nr_disks;
 	bool wp;
+	int last_prog;			/* -1: none, 0: read, 1: write */
 	int irq;			/* SMSHC: unmasked only while a program runs */
 	struct completion done;
 	struct ms_dma_desc *desc;	/* port 1's chain, coherent */
@@ -511,9 +512,12 @@ static int ms_run(struct vita_msif *ms, u8 cmd, u32 sector, u16 count)
 	u16 result, sys;
 	int ret;
 
-	writew(0, ms->regs + MSIF_SEQ_ADDR_REG);
-	for (i = 0; i < words; i++)
-		writew(prog[i], ms->regs + MSIF_SEQ_PROG_REG);
+	if (ms->last_prog != (int)write) {
+		writew(0, ms->regs + MSIF_SEQ_ADDR_REG);
+		for (i = 0; i < words; i++)
+			writew(prog[i], ms->regs + MSIF_SEQ_PROG_REG);
+		ms->last_prog = (int)write;
+	}
 	writew(count, ms->regs + MSIF_SEQ_COUNT_REG);
 	writew(write ? MSIF_SEQ_CTRL_WRITE : MSIF_SEQ_CTRL_READ, ms->regs + MSIF_SEQ_CTRL_REG);
 	writel(readl(ms->regs + MSIF_SEQ_MODE_REG) & ~MSIF_SEQ_MODE_CLEAR,
@@ -534,7 +538,8 @@ static int ms_run(struct vita_msif *ms, u8 cmd, u32 sector, u16 count)
 	disable_irq(ms->irq);
 	result = readw(ms->regs + MSIF_SEQ_RESULT_REG);
 	ret = done ? ms_result(ms, result) : -ETIMEDOUT;
-	if (ret)
+	if (ret) {
+		ms->last_prog = -1;
 		dev_err_ratelimited(ms->dev,
 				    "cmd %#04x sector %u count %u: %d, +00 %#06x +02 %#06x +08 %#06x +0c %#010x +16 %#06x +38 %#06x +3c %#06x +a0 %#010x, port 1 %#010x %#010x %#010x\n",
 				    cmd, sector, count, ret,
@@ -548,6 +553,7 @@ static int ms_run(struct vita_msif *ms, u8 cmd, u32 sector, u16 count)
 				    readl(ms->regs + MSIF_DMA1_ADDR_REG),
 				    readl(ms->regs + MSIF_DMA1_NEXT_REG),
 				    readl(ms->regs + MSIF_DMA1_FLAGS_REG));
+	}
 	writel(0, ms->regs + MSIF_DMA0_FLAGS_REG);
 	writel(0, ms->regs + MSIF_DMA1_FLAGS_REG);
 	writew(sys, ms->regs + MSIF_SYSTEM_REG);
@@ -1067,6 +1073,7 @@ static int vita_msif_probe(struct platform_device *pdev)
 	ms = devm_kzalloc(dev, sizeof(*ms), GFP_KERNEL);
 	if (!ms)
 		return -ENOMEM;
+	ms->last_prog = -1;
 
 	ms->dev = dev;
 	mutex_init(&ms->lock);

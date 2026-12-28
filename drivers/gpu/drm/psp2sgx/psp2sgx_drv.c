@@ -272,6 +272,7 @@ static int psp2sgx_probe(struct platform_device *pdev)
 
 err_sched:
 	psp2sgx_sched_fini(sgx);
+	psp2sgx_dir_slots_reset(sgx);
 	psp2sgx_vm_put(sgx->current_vm);
 	sgx->current_vm = NULL;
 err_vm:
@@ -292,6 +293,7 @@ static void psp2sgx_remove(struct platform_device *pdev)
 	/* no more samples of the GPU's registers before its power goes */
 	devm_devfreq_remove_device(sgx->dev, sgx->devfreq.devfreq);
 	psp2sgx_sched_fini(sgx);
+	psp2sgx_dir_slots_reset(sgx);
 	psp2sgx_vm_put(sgx->current_vm);
 	sgx->current_vm = NULL;
 	psp2sgx_hw_power_off(sgx);

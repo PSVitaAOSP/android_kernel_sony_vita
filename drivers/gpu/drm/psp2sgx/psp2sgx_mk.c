@@ -422,10 +422,12 @@ static struct sgx_usse_reg mask_operand(struct sgx_usse_asm *a, const struct val
 	return mask <= 0xffff ? IMM(mask) : cached(a, vc, 7, mask);
 }
 
-/* FAULT = 1 + index, the stream's RESUME 0, the stores fenced, SW_EVENT, the run's end */
+/* FAULT = (1 + index) | (BIT(31) if 3D stream), the stream's RESUME 0, fenced, SW_EVENT, exit */
 static void compiled_fault(struct sgx_usse_asm *a, u32 index, u32 resume_word, u32 exit)
 {
-	sgx_usse_limm(a, AL, R(9), index + 1);
+	u32 fault = (index + 1) | (resume_word == SGX_MK_RESUME3 ? BIT(31) : 0);
+
+	sgx_usse_limm(a, AL, R(9), fault);
 	sgx_usse_st(a, AL, R(0), IMM(SGX_MK_FAULT), R(9));
 	sgx_usse_st(a, AL, R(0), IMM(resume_word), IMM(0));
 	sgx_usse_idf(a, 0);
@@ -627,6 +629,7 @@ static bool ops_ok(const struct psp2sgx_mk_op *ops, u32 nops, const unsigned lon
 			break;
 		case SGX_MK_OP_WAIT_TA_IDLE:
 		case SGX_MK_OP_WAIT_PAGES:
+		case SGX_MK_OP_BIF_SLOT:
 			break;
 		default:
 			return false;
@@ -765,6 +768,41 @@ static int compile(struct mk_compiler *c, const struct psp2sgx_mk_runtime *rt,
 				/* no temporary survives the call for certain */
 				load_pool(a, &vc);
 				loaded_lo = loaded_hi = 0;
+				break;
+			}
+			case SGX_MK_OP_BIF_SLOT: {
+				static const u32 banks[6] = {
+					0, SGX_MASTER,
+					SGX_CORE_BANK(0), SGX_CORE_BANK(1),
+					SGX_CORE_BANK(2), SGX_CORE_BANK(3),
+				};
+				u32 b;
+
+				mark(a, n);
+				sgx_usse_ld(a, AL, R(6), R(DATA_REG), IMM(var), 0);
+				sgx_usse_ld(a, AL, R(9), R(0), IMM(SGX_MK_BIF_BANK0), 0);
+				sgx_usse_wdf(a, 0);
+				sgx_usse_limm(a, AL, R(10), ~op->mask);
+				sgx_usse_bitop(a, AL, SGX_USSE_AND, R(9), R(9), R(10), 0);
+				sgx_usse_bitop(a, AL, SGX_USSE_OR, R(9), R(9), R(6), 0);
+				sgx_usse_st(a, AL, R(0), IMM(SGX_MK_BIF_BANK0), R(9));
+				for (b = 0; b < ARRAY_SIZE(banks); b++) {
+					sgx_usse_limm(a, AL, R(10),
+						      (banks[b] + SGX_BIF_BANK0) >> 2);
+					sgx_usse_st(a, AL, R(0), IMM(SGX_MK_SV_WORD + b * 2),
+						    R(10));
+					sgx_usse_st(a, AL, R(0), IMM(SGX_MK_SV_WORD + b * 2 + 1),
+						    R(9));
+				}
+				sgx_usse_st(a, AL, R(0), IMM(SGX_MK_SV_COUNT),
+					    IMM(ARRAY_SIZE(banks)));
+				sgx_usse_idf(a, 0);
+				sgx_usse_wdf(a, 0);
+				sgx_usse_call_index(a, AL, rt->supervised);
+				load_pool(a, &vc);
+				loaded_lo = loaded_hi = 0;
+				var++;
+				n++;
 				break;
 			}
 			case SGX_MK_OP_POLL: {
@@ -1208,6 +1246,7 @@ void psp2sgx_mk_fini(struct psp2sgx_device *sgx)
 void psp2sgx_mk_reset_state(struct psp2sgx_device *sgx)
 {
 	memset(sgx->mk.state, 0, SGX_MK_STATE_WORDS * 4);
+	sgx->mk.state[SGX_MK_BIF_BANK0] = 0x00010007u;
 	wmb();
 }
 

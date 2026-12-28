@@ -43,6 +43,14 @@ static bool overlap = true;
 module_param(overlap, bool, 0644);
 MODULE_PARM_DESC(overlap, "overlap TA of next render with 3D of current render (default: 1)");
 
+/* psp2sgx.multi_vm_overlap=1: use BIF_BANK0 directory slots {0,2..6} for cross-VM TA/3D overlap */
+static bool multi_vm_overlap = true;
+module_param(multi_vm_overlap, bool, 0644);
+MODULE_PARM_DESC(multi_vm_overlap, "allow cross-VM TA/3D overlap via BIF_BANK0 LRU directory slots (default: 1)");
+
+/* Hardware BIF directory slots for client VMs (slot 1 = PTLA, slot 7 = kernel_vm/EDM) */
+static const u8 vm_dir_slots[PSP2SGX_VM_SLOTS] = { 0, 2, 3, 4, 5, 6 };
+
 /*
  * STEP_AFTER_TA and STEP_RENDER_END bound what a partial render repeats; STEP_HANDOFF is the
  * DPM's hand-over from the TA to the 3D (mk_handoff)
@@ -93,7 +101,8 @@ struct psp2sgx_job {
 	u32 mk_3d_nops;
 	u32 mk_dpm3d;			/* where the 3D's free-list load goes, the first time */
 	u32 mk_wait_ta, mk_part_end;	/* the TA's wait, the op after its partial render */
-	u32 mk_count;			/* DONE once the job is done */
+	u32 mk_count;			/* DONE once the job is done (TA/serial ring) */
+	u32 mk_count3;			/* 3D stream ring seqno (split jobs only, else 0) */
 	struct list_head mk_link;	/* published, not signalled: fence_lock */
 };
 
@@ -740,7 +749,8 @@ static u32 mk_bank(unsigned int n)
  * Directory 7, which the event data master reads through, stays the
  * kernel's: the microkernel's own accesses never walk a process's tables.
  */
-static void mk_prefix(struct mk_build *m, struct psp2sgx_vm *vm, bool inval_tlb)
+static void mk_prefix(struct mk_build *m, struct psp2sgx_vm *dir_vm, u8 hw_slot,
+		      struct psp2sgx_vm *ptla_vm, bool set_bank, bool inval_tlb)
 {
 	unsigned int n;
 
@@ -748,12 +758,15 @@ static void mk_prefix(struct mk_build *m, struct psp2sgx_vm *vm, bool inval_tlb)
 		mk_add(m, SGX_MK_OP_POLL, SGX_CORE_BANK(n) + SGX_CLKGATESTATUS,
 		       n ? SGX_CLKGATESTATUS_PIPELINE :
 			   (SGX_CLKGATESTATUS_PIPELINE & ~SGX_CLKGATESTATUS_PDS), 0);
-	for (n = 0; vm && n < MK_BANKS; n++)
-		mk_add(m, SGX_MK_OP_SV_WRITE, mk_bank(n) + SGX_BIF_DIR_LIST_BASE(0), 0,
-		       vm->pd_dma);
-	/* the 2D unit's directory (BIF_BANK0's PTLA index), Sony's register */
-	if (vm)
-		mk_add(m, SGX_MK_OP_SV_WRITE, SGX_BIF_DIR_LIST_BASE(1), 0, vm->pd_dma);
+	for (n = 0; dir_vm && n < MK_BANKS; n++)
+		mk_add(m, SGX_MK_OP_SV_WRITE, mk_bank(n) + SGX_BIF_DIR_LIST_BASE(hw_slot), 0,
+		       dir_vm->pd_dma);
+	/* the 2D unit's directory (BIF_BANK0's PTLA index = 1), Sony's register */
+	if (ptla_vm)
+		mk_add(m, SGX_MK_OP_SV_WRITE, SGX_BIF_DIR_LIST_BASE(1), 0, ptla_vm->pd_dma);
+	if (set_bank)
+		mk_add(m, SGX_MK_OP_BIF_SLOT, 0, 0x0000f0f0u,
+		       ((u32)hw_slot << 12) | ((u32)hw_slot << 4));
 	if (inval_tlb) {
 		for (n = 0; n < MK_BANKS; n++) {
 			mk_add(m, SGX_MK_OP_WRITE, mk_bank(n) + SGX_BIF_CTRL_INVAL, 0, 0);
@@ -1189,6 +1202,7 @@ static int mk_body_split(struct psp2sgx_job *job)
 			 * WAIT_TA_IDLE and free its pages, then wait for that 3D to finish. */
 			mk_add(&m, SGX_MK_OP_STORE_STATE, SGX_MK_TA_BUSY, 0, 0);
 			mk_add(&m, SGX_MK_OP_WAIT_STATE, SGX_MK_3D_DONE, 0, 0);
+			mk_add(&m, SGX_MK_OP_BIF_SLOT, 0, 0x0000f000u, 0);
 			mk_3d_prefix(&m);
 			mk_partial(&m, job, after_ta + 1, end, wait, NULL);
 			m.ops[wait].reg = m.n - wait;
@@ -1516,13 +1530,22 @@ static void mk_report(struct psp2sgx_device *sgx)
  */
 static struct psp2sgx_job *mk_stopped_job(struct psp2sgx_device *sgx)
 {
-	u32 *st = sgx->mk.state, pos = READ_ONCE(st[SGX_MK_POS]);
+	u32 *st = sgx->mk.state, fault = READ_ONCE(st[SGX_MK_FAULT]);
 	struct psp2sgx_job *job;
 
-	if (READ_ONCE(st[SGX_MK_FAULT]))
+	if (fault & BIT(31)) {
+		u32 pos3 = READ_ONCE(st[SGX_MK_POS3]);
+
+		list_for_each_entry(job, &sgx->mk_jobs, mk_link)
+			if (job->mk_count3 && job->mk_count3 == pos3)
+				return job;
+	} else if (fault) {
+		u32 pos = READ_ONCE(st[SGX_MK_POS]);
+
 		list_for_each_entry(job, &sgx->mk_jobs, mk_link)
 			if (job->mk_count == pos)
 				return job;
+	}
 	return list_first_entry_or_null(&sgx->mk_jobs, struct psp2sgx_job, mk_link);
 }
 
@@ -1533,8 +1556,15 @@ static struct psp2sgx_job *mk_stopped_job(struct psp2sgx_device *sgx)
 static void mk_stopped(struct psp2sgx_device *sgx, const char *why)
 {
 	u32 *st = sgx->mk.state;
-	u32 fault = READ_ONCE(st[SGX_MK_FAULT]), pos = READ_ONCE(st[SGX_MK_POS]);
-	const struct psp2sgx_mk_shape *s = sgx->mk_slot_shape[(pos - 1) % SGX_MK_JOBS_MAX];
+	u32 raw_fault = READ_ONCE(st[SGX_MK_FAULT]);
+	bool fault_3d = !!(raw_fault & BIT(31));
+	u32 fault = raw_fault & 0x7fffffffu;
+	u32 pos = READ_ONCE(st[SGX_MK_POS]), pos3 = READ_ONCE(st[SGX_MK_POS3]);
+	u32 fpos = fault_3d ? pos3 : pos;
+	const struct psp2sgx_mk_shape *s = fpos ?
+		(fault_3d ? sgx->mk_slot_shape3[(fpos - 1) % SGX_MK_JOBS_MAX] :
+			    sgx->mk_slot_shape[(fpos - 1) % SGX_MK_JOBS_MAX]) :
+		NULL;
 	struct psp2sgx_dump_extra x = { };
 	struct psp2sgx_vm *prev;
 	struct psp2sgx_job *job;
@@ -1555,12 +1585,12 @@ static void mk_stopped(struct psp2sgx_device *sgx, const char *why)
 	memcpy(prev_comm, sgx->mk_prev.comm, sizeof(prev_comm));
 	spin_unlock_irqrestore(&sgx->fence_lock, flags);
 
-	dev_err(sgx->dev, "microkernel stopped (%s): job %u of %u, done %u, resume %#x, 3d %u of %u resume3 %#x, ta_done %u 3d_done %u, fault %u, value %#x, runs %u, event %#x\n",
+	dev_err(sgx->dev, "microkernel stopped (%s): job %u of %u, done %u, resume %#x, 3d %u of %u resume3 %#x, ta_done %u 3d_done %u, fault %s%u, value %#x, runs %u, event %#x\n",
 		why, pos, READ_ONCE(st[SGX_MK_END]), READ_ONCE(st[SGX_MK_DONE]),
-		READ_ONCE(st[SGX_MK_RESUME]), READ_ONCE(st[SGX_MK_POS3]),
+		READ_ONCE(st[SGX_MK_RESUME]), pos3,
 		READ_ONCE(st[SGX_MK_END3]), READ_ONCE(st[SGX_MK_RESUME3]),
 		READ_ONCE(st[SGX_MK_TA_DONE]), READ_ONCE(st[SGX_MK_3D_DONE]),
-		fault, READ_ONCE(st[SGX_MK_VALUE]),
+		fault_3d ? "3D:" : "", fault, READ_ONCE(st[SGX_MK_VALUE]),
 		READ_ONCE(st[SGX_MK_RUNS]), READ_ONCE(st[SGX_MK_EVENT]));
 	if (sgx_read(sgx, SGX_MASTER_EVENT_STATUS) &
 	    (SGX_EVENT_DPM_OUT_OF_MEMORY_MT | SGX_EVENT_DPM_OUT_OF_MEMORY_GBL))
@@ -1574,8 +1604,9 @@ static void mk_stopped(struct psp2sgx_device *sgx, const char *why)
 			fault - 1, s->ops[fault - 1].reg, s->ops[fault - 1].mask,
 			s->ops[fault - 1].value);
 	if (s) {
-		u32 at = READ_ONCE(st[SGX_MK_AT]), i, *slot = sgx->mk.region + SGX_MK_SLOTS +
-			((pos - 1) % SGX_MK_JOBS_MAX) * SGX_MK_DATA_WORDS * 4;
+		u32 at = READ_ONCE(st[SGX_MK_AT]), i, *slot = sgx->mk.region +
+			(fault_3d ? SGX_MK_SLOTS3 : SGX_MK_SLOTS) +
+			((fpos - 1) % SGX_MK_JOBS_MAX) * SGX_MK_DATA_WORDS * 4;
 
 		dev_err(sgx->dev, "microkernel: its list: %u ops, %u variable, entry %u; at op %u: %u %#x %#x %#x; code used %u\n",
 			s->nops, bitmap_weight(s->var, s->nops), s->entry, at,
@@ -1738,9 +1769,10 @@ static int mk_publish(struct psp2sgx_job *job, struct dma_fence *fence)
 	u32 *st = sgx->mk.state, idx, idx3, i;
 	u32 tlb_gen = (u32)atomic_read(&vm->tlb_gen);
 	bool vm_changed = vm != sgx->current_vm;
-	bool inval_tlb = vm_changed || tlb_gen != sgx->current_tlb_gen;
-	bool can_split = overlap && sgx->pb.loaded && !job->transfer &&
-			 !vm_changed && !inval_tlb && job->mk_ta_ops && job->mk_3d_ops;
+	bool use_xvm = multi_vm_overlap;
+	int slot_idx = -1;
+	u8 hw_slot = 0;
+	bool need_dir_load, inval_tlb, can_split;
 	bool first, load = false;
 	u32 prev_3d_done = READ_ONCE(st[SGX_MK_3D_DONE]);
 	u32 in_flight = sgx->mk_end - prev_3d_done;
@@ -1748,13 +1780,51 @@ static int mk_publish(struct psp2sgx_job *job, struct dma_fence *fence)
 	unsigned long flags;
 	int err;
 
+	if (use_xvm) {
+		for (i = 0; i < PSP2SGX_VM_SLOTS; i++) {
+			if (sgx->dir_slots[i].vm == vm) {
+				slot_idx = (int)i;
+				break;
+			}
+		}
+		if (slot_idx >= 0) {
+			hw_slot = vm_dir_slots[slot_idx];
+			need_dir_load = false;
+			inval_tlb = tlb_gen != sgx->dir_slots[slot_idx].tlb_gen;
+		} else {
+			/* Pick an empty slot or LRU slot by last_seq */
+			slot_idx = 0;
+			for (i = 0; i < PSP2SGX_VM_SLOTS; i++) {
+				if (!sgx->dir_slots[i].vm) {
+					slot_idx = (int)i;
+					break;
+				}
+				if ((s32)(sgx->dir_slots[i].last_seq -
+					  sgx->dir_slots[slot_idx].last_seq) < 0)
+					slot_idx = (int)i;
+			}
+			hw_slot = vm_dir_slots[slot_idx];
+			need_dir_load = true;
+			inval_tlb = true;
+		}
+		can_split = overlap && sgx->pb.loaded && !job->transfer &&
+			    !need_dir_load && !inval_tlb && job->mk_ta_ops && job->mk_3d_ops;
+	} else {
+		need_dir_load = vm_changed;
+		inval_tlb = vm_changed || tlb_gen != sgx->current_tlb_gen;
+		can_split = overlap && sgx->pb.loaded && !job->transfer &&
+			    !vm_changed && !inval_tlb && job->mk_ta_ops && job->mk_3d_ops;
+	}
+
 	if (can_split) {
 		sgx->mk_split++;
 		if (in_flight)
 			sgx->mk_split_busy++;
+		if (vm_changed)
+			sgx->mk_split_xvm++;
 	} else if (job->transfer) {
 		sgx->mk_ser_xfer++;
-	} else if (vm_changed) {
+	} else if (need_dir_load || (!use_xvm && vm_changed)) {
 		sgx->mk_ser_vm++;
 	} else if (inval_tlb) {
 		sgx->mk_ser_tlb++;
@@ -1777,6 +1847,8 @@ static int mk_publish(struct psp2sgx_job *job, struct dma_fence *fence)
 		mk_add(&m, SGX_MK_OP_WAIT_STATE, SGX_MK_3D_DONE, 0, wait_3d);
 		mk_add(&m, SGX_MK_OP_WAIT_PAGES, 0, 0, page_budget);
 		mk_add(&m, SGX_MK_OP_STORE_STATE, SGX_MK_TA_BUSY, 0, 1);
+		if (use_xvm)
+			mk_add(&m, SGX_MK_OP_BIF_SLOT, 0, 0x000000f0u, (u32)hw_slot << 4);
 		mk_ta_prefix(&m);
 		for (i = 0; i < job->mk_ta_nops; i++) {
 			struct psp2sgx_mk_op op = job->mk_ta_ops[i];
@@ -1788,6 +1860,8 @@ static int mk_publish(struct psp2sgx_job *job, struct dma_fence *fence)
 			else if (op.op == SGX_MK_OP_WAIT_STATE &&
 				 op.reg == SGX_MK_3D_DONE)
 				op.value = seq - 1;
+			else if (op.op == SGX_MK_OP_BIF_SLOT)
+				op.value = (u32)hw_slot << 12;
 			mk_add(&m, op.op, op.reg, op.mask, op.value);
 		}
 		mk_slc_req(&m, 0x10);
@@ -1817,6 +1891,8 @@ static int mk_publish(struct psp2sgx_job *job, struct dma_fence *fence)
 		mk_add(&m, SGX_MK_OP_WAIT_STATE, SGX_MK_TA_DONE, 0, seq);
 		mk_add(&m, SGX_MK_OP_WAIT_TA_IDLE, 0, 0, 0);
 		mk_add(&m, SGX_MK_OP_COUNT, SGX_MK_D3_KICKS, 0, 0);
+		if (use_xvm)
+			mk_add(&m, SGX_MK_OP_BIF_SLOT, 0, 0x0000f000u, (u32)hw_slot << 12);
 		mk_3d_prefix(&m);
 		for (i = 0; i < job->mk_3d_nops; i++) {
 			struct psp2sgx_mk_op op = job->mk_3d_ops[i];
@@ -1856,6 +1932,13 @@ static int mk_publish(struct psp2sgx_job *job, struct dma_fence *fence)
 		((u32 *)(sgx->mk.region + SGX_MK_JOBS3))[idx3] = s_3d->entry;
 		sgx->mk_slot_shape[idx] = s_ta;
 		sgx->mk_slot_shape3[idx3] = s_3d;
+		if (use_xvm && slot_idx >= 0)
+			sgx->dir_slots[slot_idx].last_seq = seq;
+		if (vm != sgx->current_vm) {
+			psp2sgx_vm_put(sgx->current_vm);
+			sgx->current_vm = psp2sgx_vm_get(vm);
+		}
+		sgx->current_tlb_gen = tlb_gen;
 
 		spin_lock_irqsave(&sgx->fence_lock, flags);
 		if (fence) {
@@ -1866,7 +1949,7 @@ static int mk_publish(struct psp2sgx_job *job, struct dma_fence *fence)
 			job->done = dma_fence_get(fence);
 		}
 		job->mk_count = ++sgx->mk_end;
-		sgx->mk_end3++;
+		job->mk_count3 = ++sgx->mk_end3;
 		job->started = ktime_get();
 		{
 			u32 tidx = sgx->trace_head++;
@@ -1907,7 +1990,9 @@ static int mk_publish(struct psp2sgx_job *job, struct dma_fence *fence)
 		bool compile = false;
 
 		mk_add(&m, SGX_MK_OP_WAIT_STATE, SGX_MK_3D_DONE, 0, sgx->mk_end);
-		mk_prefix(&m, vm_changed ? vm : NULL, inval_tlb);
+		mk_prefix(&m, need_dir_load ? vm : NULL, hw_slot,
+			  (need_dir_load || job->transfer || vm_changed) ? vm : NULL,
+			  use_xvm || need_dir_load, inval_tlb);
 		if (!job->transfer) {
 			mk_add(&m, SGX_MK_OP_WRITE, SGX_CLKGATECTL2, 0, SGX_CLKGATECTL2_USE_ON);
 			mk_add(&m, SGX_MK_OP_WRITE, SGX_DMS_CTRL, 0, SGX_DMS_CTRL_JOB);
@@ -1957,6 +2042,14 @@ static int mk_publish(struct psp2sgx_job *job, struct dma_fence *fence)
 			     m.ops, s);
 		((u32 *)(sgx->mk.region + SGX_MK_JOBS))[idx] = s->entry;
 		sgx->mk_slot_shape[idx] = s;
+		if (use_xvm && slot_idx >= 0) {
+			if (sgx->dir_slots[slot_idx].vm != vm) {
+				psp2sgx_vm_put(sgx->dir_slots[slot_idx].vm);
+				sgx->dir_slots[slot_idx].vm = psp2sgx_vm_get(vm);
+			}
+			sgx->dir_slots[slot_idx].tlb_gen = tlb_gen;
+			sgx->dir_slots[slot_idx].last_seq = sgx->mk_end + 1;
+		}
 		if (vm != sgx->current_vm) {
 			psp2sgx_vm_put(sgx->current_vm);
 			sgx->current_vm = psp2sgx_vm_get(vm);
@@ -1972,6 +2065,7 @@ static int mk_publish(struct psp2sgx_job *job, struct dma_fence *fence)
 			job->done = dma_fence_get(fence);
 		}
 		job->mk_count = ++sgx->mk_end;
+		job->mk_count3 = 0;
 		job->started = ktime_get();
 		{
 			u32 tidx = sgx->trace_head++;
@@ -2049,6 +2143,7 @@ static int mk_reset(struct psp2sgx_device *sgx)
 		psp2sgx_mk_reset_state(sgx);
 		sgx->mk_end = 0;
 		sgx->mk_end3 = 0;
+		psp2sgx_dir_slots_reset(sgx);
 		psp2sgx_vm_put(sgx->current_vm);
 		sgx->current_vm = NULL;
 		sgx->current_tlb_gen = 0;
@@ -2269,7 +2364,7 @@ static int busy_show(struct seq_file *m, void *data)
 	struct psp2sgx_device *sgx = to_psp2sgx(entry->dev);
 
 	/* tools read the fields up to hz in this order (gpucounters, gpubench) */
-	seq_printf(m, "jobs %u ta %u 3d %u either %u hz %lu partial renders %u late runs %u kicks %u split %u busy %u wakes %u ser_vm %u ser_tlb %u ser_xfer %u ser_oth %u\n",
+	seq_printf(m, "jobs %u ta %u 3d %u either %u hz %lu partial renders %u late runs %u kicks %u split %u busy %u xvm %u wakes %u ser_vm %u ser_tlb %u ser_xfer %u ser_oth %u\n",
 		   READ_ONCE(sgx->mk.state[SGX_MK_DONE]),
 		   sgx_read(sgx, SGX_MASTER_CORE + SGX_EMU_TA_CYCLE),
 		   sgx_read(sgx, SGX_MASTER_CORE + SGX_EMU_3D_CYCLE),
@@ -2277,6 +2372,7 @@ static int busy_show(struct seq_file *m, void *data)
 		   clk_get_rate(sgx->clk), READ_ONCE(sgx->mk.state[SGX_MK_PARTIALS]),
 		   READ_ONCE(sgx->mk.state[SGX_MK_LATE]), READ_ONCE(sgx->mk_late_kicks),
 		   READ_ONCE(sgx->mk_split), READ_ONCE(sgx->mk_split_busy),
+		   READ_ONCE(sgx->mk_split_xvm),
 		   READ_ONCE(sgx->mk_ta_wakes), READ_ONCE(sgx->mk_ser_vm),
 		   READ_ONCE(sgx->mk_ser_tlb), READ_ONCE(sgx->mk_ser_xfer),
 		   READ_ONCE(sgx->mk_ser_other));
@@ -2641,8 +2737,11 @@ int psp2sgx_ioctl_submit(struct drm_device *drm, void *data,
 			goto err_exec;
 	}
 	for (i = 0; i < job->nr_bos; i++) {
+		enum dma_resv_usage usage = (sbos[i].flags & PSP2SGX_SUBMIT_BO_WRITE) ?
+			DMA_RESV_USAGE_READ : DMA_RESV_USAGE_WRITE;
+
 		if ((sbos[i].flags & PSP2SGX_SUBMIT_BO_TA) &&
-		    !dma_resv_test_signaled(job->bos[i]->resv, DMA_RESV_USAGE_WRITE))
+		    !dma_resv_test_signaled(job->bos[i]->resv, usage))
 			job->ta_wait_3d = true;
 		err = drm_sched_job_add_implicit_dependencies(&job->base, job->bos[i],
 							      sbos[i].flags & PSP2SGX_SUBMIT_BO_WRITE);

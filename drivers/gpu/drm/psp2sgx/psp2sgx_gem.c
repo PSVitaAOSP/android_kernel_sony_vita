@@ -15,6 +15,8 @@
 #include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
 #include <linux/dma-resv.h>
+#include <linux/mm.h>
+#include <linux/moduleparam.h>
 #include <linux/slab.h>
 
 #include <drm/drm_file.h>
@@ -25,6 +27,10 @@
 
 #include "psp2sgx_drv.h"
 #include "psp2sgx_gem.h"
+
+static bool ta_shmem;
+module_param(ta_shmem, bool, 0644);
+MODULE_PARM_DESC(ta_shmem, "Route PDS/code BOs to LPDDR2 shmem when >80 MiB free to reduce CDRAM contention");
 
 static const struct {
 	u32 start, end;
@@ -348,13 +354,24 @@ int psp2sgx_ioctl_bo_create(struct drm_device *drm, void *data,
 		return -EINVAL;
 
 	/* Prefer CDRAM when available; fall back to shmem on -ENOMEM unless
-	 * CDRAM is strictly required (scanout/VIP PSP2SGX_BO_CDRAM). */
+	 * CDRAM is strictly required (scanout/VIP PSP2SGX_BO_CDRAM).
+	 * Optional ta_shmem: route TA-read-heavy PDS/code BOs to LPDDR2 when
+	 * >80 MiB free so CDRAM serves color/depth/textures/PB uncontested. */
 	if (sgx->cdram.size) {
 		bool strict = !!(args->flags & PSP2SGX_BO_CDRAM);
+		bool prefer_shmem = ta_shmem && !strict &&
+			(heap == PSP2SGX_BO_HEAP_PDS ||
+			 heap == PSP2SGX_BO_HEAP_CODE_VERTEX ||
+			 heap == PSP2SGX_BO_HEAP_CODE_FRAGMENT) &&
+			si_mem_available() > (80u << (20 - PAGE_SHIFT));
 
-		obj = psp2sgx_cdram_create(sgx, args->size, strict);
-		if (IS_ERR(obj) && PTR_ERR(obj) == -ENOMEM && !strict)
+		if (prefer_shmem) {
 			obj = create_shmem(sgx, args->size);
+		} else {
+			obj = psp2sgx_cdram_create(sgx, args->size, strict);
+			if (IS_ERR(obj) && PTR_ERR(obj) == -ENOMEM && !strict)
+				obj = create_shmem(sgx, args->size);
+		}
 	} else {
 		obj = create_shmem(sgx, args->size);
 	}

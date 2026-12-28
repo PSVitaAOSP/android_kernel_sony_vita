@@ -80,6 +80,7 @@ enum {
 	SGX_MK_TA_BUSY,		/* GPU: nonzero while a split TA is in flight */
 	SGX_MK_TA_SCENES,	/* GPU: split TAs binned and stored */
 	SGX_MK_D3_KICKS,	/* GPU: split 3Ds started */
+	SGX_MK_BIF_BANK0,	/* GPU: shadow of BIF_BANK0 for atomic TA/3D slot updates */
 	SGX_MK_STATE_WORDS,
 };
 
@@ -128,7 +129,8 @@ enum {
 	SGX_MK_OP_STORE_STATE,	/* state[reg] = value (value < 0x80) */
 	SGX_MK_OP_WAIT_TA_IDLE,	/* until state[SGX_MK_TA_BUSY] == 0, yielding if not met */
 	SGX_MK_OP_WAIT_PAGES,	/* until TA_SCENES==D3_KICKS or (PAGE_STATUS>>16) <= value */
-	SGX_MK_OP_LAST = SGX_MK_OP_WAIT_PAGES,
+	SGX_MK_OP_BIF_SLOT,	/* atomic BIF_BANK0 = (BIF_BANK0 & ~mask) | slot_val on all banks */
+	SGX_MK_OP_LAST = SGX_MK_OP_BIF_SLOT,
 };
 
 #define SGX_MK_VAR		1u	/* a WRITE's mask: its value comes from the data slot */
@@ -143,7 +145,7 @@ static inline bool psp2sgx_mk_is_var(const struct psp2sgx_mk_op *op,
 				     const unsigned long *variable, u32 n)
 {
 	if (op->op == SGX_MK_OP_VALUE || op->op == SGX_MK_OP_WAIT_STATE ||
-	    op->op == SGX_MK_OP_WRITE_RELOAD)
+	    op->op == SGX_MK_OP_WRITE_RELOAD || op->op == SGX_MK_OP_BIF_SLOT)
 		return true;
 	return (op->op == SGX_MK_OP_WRITE || op->op == SGX_MK_OP_SV_WRITE) &&
 	       ((op->mask & SGX_MK_VAR) || (variable && test_bit(n, variable)));

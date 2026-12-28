@@ -152,43 +152,49 @@ int psp2sgx_hw_slc_writeback(struct psp2sgx_device *sgx)
 			   SGX_SLC_EVENT_FLUSH);
 }
 
+void psp2sgx_dir_slots_reset(struct psp2sgx_device *sgx)
+{
+	unsigned int i;
+
+	for (i = 0; i < PSP2SGX_VM_SLOTS; i++) {
+		psp2sgx_vm_put(sgx->dir_slots[i].vm);
+		sgx->dir_slots[i].vm = NULL;
+		sgx->dir_slots[i].tlb_gen = 0;
+		sgx->dir_slots[i].last_seq = 0;
+	}
+}
+
 /* Point every requestor at vm's page directory and drop the BIF's TLBs. */
 void psp2sgx_hw_set_vm(struct psp2sgx_device *sgx, struct psp2sgx_vm *vm)
 {
 	unsigned int n;
+	u32 kpd = sgx->kernel_vm ? sgx->kernel_vm->pd_dma : vm->pd_dma;
 
+	psp2sgx_dir_slots_reset(sgx);
 	if (sgx->current_vm != vm) {
 		psp2sgx_vm_put(sgx->current_vm);
 		sgx->current_vm = psp2sgx_vm_get(vm);
 	}
 	sgx->current_tlb_gen = 0;
 	sgx_write(sgx, SGX_BIF_DIR_LIST_BASE(0), vm->pd_dma);
-	sgx_write(sgx, SGX_BIF_DIR_LIST_BASE(7), vm->pd_dma);
-	/*
-	 * as the microkernel invalidates (A 0x0c89: str [0xc34] = #8), from 0:
-	 * the register reads back 8 afterwards, so rewriting 8 may not start
-	 * another invalidate.  On the DevKit cores 2 and 3 faulted at a page
-	 * whose PTE was valid (BIF_FAULT 0x01010000, PTE 0x7a677001) after
-	 * the directory and 8 had been written to every bank.
-	 */
+	sgx_write(sgx, SGX_BIF_DIR_LIST_BASE(1), vm->pd_dma);
+	sgx_write(sgx, SGX_BIF_DIR_LIST_BASE(7), kpd);
+	sgx_write(sgx, SGX_BIF_BANK0, 0x00010007u);
 	sgx_write(sgx, SGX_BIF_CTRL_INVAL, 0);
 	sgx_write(sgx, SGX_BIF_CTRL_INVAL, SGX_BIF_CTRL_INVAL_ALL);
-	/*
-	 * Sony keeps one GPU address space, this driver switches per process.
-	 * On the DevKit the first job of a second process faulted on cores 2
-	 * and 3 only (BIF_FAULT 0x01010000, invalid page) while cores 0 and 1
-	 * ran it: the bank 0 write may not reach the other cores' TLBs.  Each
-	 * core and the master get the directory and the invalidate too.
-	 */
 	sgx_write(sgx, SGX_MASTER_BIF_CTRL + SGX_BIF_DIR_LIST_BASE(0) - 0x0c00, vm->pd_dma);
-	sgx_write(sgx, SGX_MASTER_BIF_CTRL + SGX_BIF_DIR_LIST_BASE(7) - 0x0c00, vm->pd_dma);
+	sgx_write(sgx, SGX_MASTER_BIF_CTRL + SGX_BIF_DIR_LIST_BASE(1) - 0x0c00, vm->pd_dma);
+	sgx_write(sgx, SGX_MASTER_BIF_CTRL + SGX_BIF_DIR_LIST_BASE(7) - 0x0c00, kpd);
+	sgx_write(sgx, SGX_MASTER_BIF_CTRL + SGX_BIF_BANK0 - 0x0c00, 0x00010007u);
 	sgx_write(sgx, SGX_MASTER_BIF_CTRL + SGX_BIF_CTRL_INVAL - 0x0c00, 0);
 	sgx_write(sgx, SGX_MASTER_BIF_CTRL + SGX_BIF_CTRL_INVAL - 0x0c00, SGX_BIF_CTRL_INVAL_ALL);
 	for (n = 0; n < PSP2SGX_NUM_CORES; n++) {
 		u32 bank = SGX_CORE_BANK(n);
 
 		sgx_write(sgx, bank + SGX_BIF_DIR_LIST_BASE(0), vm->pd_dma);
-		sgx_write(sgx, bank + SGX_BIF_DIR_LIST_BASE(7), vm->pd_dma);
+		sgx_write(sgx, bank + SGX_BIF_DIR_LIST_BASE(1), vm->pd_dma);
+		sgx_write(sgx, bank + SGX_BIF_DIR_LIST_BASE(7), kpd);
+		sgx_write(sgx, bank + SGX_BIF_BANK0, 0x00010007u);
 		sgx_write(sgx, bank + SGX_BIF_CTRL_INVAL, 0);
 		sgx_write(sgx, bank + SGX_BIF_CTRL_INVAL, SGX_BIF_CTRL_INVAL_ALL);
 	}

@@ -106,6 +106,12 @@ struct psp2sgx_device {
 	struct clk *clk;		/* the core clock (BaseClk's, read-only) */
 	struct psp2sgx_vm *current_vm;	/* the GPU's page directory, referenced */
 	u32 current_tlb_gen;		/* vm->tlb_gen at last BIF TLB invalidation */
+#define PSP2SGX_VM_SLOTS		6u
+	struct psp2sgx_dir_slot {
+		struct psp2sgx_vm *vm;	/* referenced, or NULL */
+		u32 tlb_gen;		/* vm->tlb_gen when loaded into this slot */
+		u32 last_seq;		/* mk_end of last job using this slot */
+	} dir_slots[PSP2SGX_VM_SLOTS];
 	/* the last job the microkernel counted done (fence_lock): a stop's wait on the
 	 * primitive pipeline may be that job's, whatever process owns it */
 	struct {
@@ -136,6 +142,7 @@ struct psp2sgx_device {
 	u32 mk_late_kicks;		/* runs kicked for a job a run found after BUSY 0 */
 	u32 mk_split;			/* jobs published on dual-stream path */
 	u32 mk_split_busy;		/* split jobs published while prior 3D in flight */
+	u32 mk_split_xvm;		/* split jobs crossing VM via BIF_BANK0 */
 	u32 mk_ta_wakes;		/* TA wakeup kicks issued while BUSY == 1 */
 	u32 mk_ser_vm;			/* serial fallback: VM switch */
 	u32 mk_ser_tlb;			/* serial fallback: same VM, TLB gen changed */
@@ -249,6 +256,7 @@ void psp2sgx_devfreq_resume(struct psp2sgx_device *sgx);
 int psp2sgx_hw_slc_flush(struct psp2sgx_device *sgx);
 int psp2sgx_hw_slc_writeback(struct psp2sgx_device *sgx);
 void psp2sgx_hw_set_vm(struct psp2sgx_device *sgx, struct psp2sgx_vm *vm);
+void psp2sgx_dir_slots_reset(struct psp2sgx_device *sgx);
 
 void psp2sgx_diag_dump(struct psp2sgx_device *sgx, const char *why, struct psp2sgx_vm *vm,
 		       struct psp2sgx_vm *prev);

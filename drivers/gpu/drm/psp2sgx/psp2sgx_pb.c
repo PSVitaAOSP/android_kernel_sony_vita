@@ -26,11 +26,12 @@
 #define PB_TABLE_BYTES	SZ_256K		/* 64Ki page numbers */
 #define PB_SLOT_BYTES	SZ_4K		/* a state slot is 34 words */
 /*
- * 16 MiB of 4 KiB pages for every context, libgxm's default.  Nothing handles a render that
- * bins more (no partial render, no grow): its TA stalls at DPM_ZLS_PAGE_THRESHOLD and the job
- * stops the GPU (psp2sgx_job.c names it).  8 MiB was too little for a Chrome page.
+ * 20 MiB of 4 KiB pages for every context (above libgxm's 16 MiB default to reduce partial
+ * renders while keeping ~9 MiB CDRAM headroom under 1080p60 BBB).  Nothing handles a render
+ * that bins more (no partial render, no grow): its TA stalls at DPM_ZLS_PAGE_THRESHOLD and
+ * the job stops the GPU (psp2sgx_job.c names it).  8 MiB was too little for a Chrome page.
  */
-#define PB_PAGES	4096u
+#define PB_PAGES	5120u
 static_assert(PB_TABLE_BYTES + PB_PAGES * SZ_4K + PB_SLOT_BYTES <= PSP2SGX_PB_WINDOW);
 
 bool psp2sgx_pb_pde(u32 va)

@@ -163,11 +163,11 @@ static irqreturn_t psp2sgx_irq(int irq, void *data)
 {
 	struct psp2sgx_device *sgx = data;
 
-	/* the microkernel's wake: the thread signals the jobs it counted */
+	/* Signal fences directly in hardirq; only wake the thread for slow work. */
 	if (!(sgx_read(sgx, SGX_EVENT_STATUS) & SGX_EVENT_SW))
 		return IRQ_NONE;
 	sgx_write(sgx, SGX_EVENT_HOST_CLEAR, SGX_EVENT_SW);
-	return IRQ_WAKE_THREAD;
+	return psp2sgx_job_irq_hard(sgx) ? IRQ_WAKE_THREAD : IRQ_HANDLED;
 }
 
 static irqreturn_t psp2sgx_irq_thread(int irq, void *data)

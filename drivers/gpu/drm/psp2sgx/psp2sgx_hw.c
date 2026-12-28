@@ -161,6 +161,7 @@ void psp2sgx_hw_set_vm(struct psp2sgx_device *sgx, struct psp2sgx_vm *vm)
 		psp2sgx_vm_put(sgx->current_vm);
 		sgx->current_vm = psp2sgx_vm_get(vm);
 	}
+	sgx->current_tlb_gen = 0;
 	sgx_write(sgx, SGX_BIF_DIR_LIST_BASE(0), vm->pd_dma);
 	sgx_write(sgx, SGX_BIF_DIR_LIST_BASE(7), vm->pd_dma);
 	/*

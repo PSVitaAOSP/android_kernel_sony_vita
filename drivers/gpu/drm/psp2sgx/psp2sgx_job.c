@@ -63,7 +63,6 @@ struct psp2sgx_job {
 	struct pid *pid;		/* the submitting process, signalled if the job stops the GPU */
 	char comm[TASK_COMM_LEN];
 	struct drm_gem_object **bos;
-	u32 *bo_va;			/* where each of bos sits in vm */
 	u32 nr_bos;
 	struct psp2sgx_step *steps;
 	u32 nr_steps, max_steps;
@@ -538,25 +537,19 @@ static int build_render(struct job_build *b,
  * address space: what the process has not mapped faults like a render's
  * access.
  */
-static int build_transfer(struct psp2sgx_job *job, const struct drm_psp2sgx_submit *args)
+static int build_transfer(struct psp2sgx_job *job, const u32 *words, u32 nr_cmds)
 {
 	struct job_build b = { .job = job };
-	u32 *words, i;
+	u32 i;
 
-	if (!args->nr_cmds || args->nr_cmds > PSP2SGX_MAX_TRANSFER_WORDS)
-		return -EINVAL;
 	job->transfer = true;
-	job->max_steps = args->nr_cmds + 8;
+	job->max_steps = nr_cmds + 8;
 	job->steps = job->sgx->build_steps;
-	words = memdup_array_user(u64_to_user_ptr(args->cmds), args->nr_cmds, sizeof(*words));
-	if (IS_ERR(words))
-		return PTR_ERR(words);
 	/* a completion left set would end the wait at once (Sony clears it first) */
 	write_reg(&b, SGX_MASTER_EVENT_HOST_CLEAR, SGX_EVENT_TWOD_COMPLETE);
 	write_reg(&b, SGX_MASTER_CLKGATECTL2, SGX_MASTER_CLKGATECTL2_PTLA_ON);
-	for (i = 0; i < args->nr_cmds; i++)
+	for (i = 0; i < nr_cmds; i++)
 		write_reg(&b, SGX_MASTER_PTLA_SLAVE_CMD_0, words[i]);
-	kfree(words);
 	write_reg(&b, SGX_MASTER_PTLA_SLAVE_CMD_0, SGX_PTLA_FLUSH);
 	/* polled: the event program does not start on it (psp2sgx_hw.c) */
 	wait_reg(&b, SGX_MASTER_EVENT_STATUS, SGX_EVENT_TWOD_COMPLETE, SGX_EVENT_TWOD_COMPLETE,
@@ -567,18 +560,14 @@ static int build_transfer(struct psp2sgx_job *job, const struct drm_psp2sgx_subm
 	return b.err;
 }
 
-static int build_steps(struct psp2sgx_job *job, const struct drm_psp2sgx_submit *args)
+static int build_steps(struct psp2sgx_job *job, const struct drm_psp2sgx_submit *args,
+		       const void *cmds)
 {
 	struct job_build b = { .job = job };
-	struct drm_psp2sgx_reg_op *ops;
 	int err;
 
 	if (args->type == PSP2SGX_JOB_TRANSFER)
-		return build_transfer(job, args);
-	if (args->type != PSP2SGX_JOB_RENDER)
-		return -EINVAL;
-	if (!args->nr_cmds || args->nr_cmds > PSP2SGX_MAX_REG_OPS)
-		return -EINVAL;
+		return build_transfer(job, cmds, args->nr_cmds);
 	/* room for a render's clears in every core and what the kernel adds; more fails */
 	job->max_steps = args->nr_cmds * 2 + 64 * (PSP2SGX_NUM_CORES + 2);
 	job->steps = job->sgx->build_steps;
@@ -595,12 +584,8 @@ static int build_steps(struct psp2sgx_job *job, const struct drm_psp2sgx_submit 
 	write_reg(&b, SGX_CLKGATECTL2, SGX_CLKGATECTL2_USE_ON);
 	write_reg(&b, SGX_DMS_CTRL, SGX_DMS_CTRL_JOB);
 
-	ops = memdup_array_user(u64_to_user_ptr(args->cmds), args->nr_cmds, sizeof(*ops));
-	if (IS_ERR(ops))
-		return PTR_ERR(ops);
 	job->nr_variants = 0;
-	err = build_render(&b, ops, args->nr_cmds);
-	kfree(ops);
+	err = build_render(&b, cmds, args->nr_cmds);
 	if (err)
 		return err;
 	variant_values(&b);
@@ -730,7 +715,7 @@ static u32 mk_bank(unsigned int n)
  * Directory 7, which the event data master reads through, stays the
  * kernel's: the microkernel's own accesses never walk a process's tables.
  */
-static void mk_prefix(struct mk_build *m, struct psp2sgx_vm *vm)
+static void mk_prefix(struct mk_build *m, struct psp2sgx_vm *vm, bool inval_tlb)
 {
 	unsigned int n;
 
@@ -743,10 +728,12 @@ static void mk_prefix(struct mk_build *m, struct psp2sgx_vm *vm)
 	/* the 2D unit's directory (BIF_BANK0's PTLA index), Sony's register */
 	if (vm)
 		mk_add(m, SGX_MK_OP_SV_WRITE, SGX_BIF_DIR_LIST_BASE(1), 0, vm->pd_dma);
-	for (n = 0; n < MK_BANKS; n++) {
-		mk_add(m, SGX_MK_OP_WRITE, mk_bank(n) + SGX_BIF_CTRL_INVAL, 0, 0);
-		mk_add(m, SGX_MK_OP_WRITE, mk_bank(n) + SGX_BIF_CTRL_INVAL, 0,
-		       SGX_BIF_CTRL_INVAL_ALL);
+	if (inval_tlb) {
+		for (n = 0; n < MK_BANKS; n++) {
+			mk_add(m, SGX_MK_OP_WRITE, mk_bank(n) + SGX_BIF_CTRL_INVAL, 0, 0);
+			mk_add(m, SGX_MK_OP_WRITE, mk_bank(n) + SGX_BIF_CTRL_INVAL, 0,
+			       SGX_BIF_CTRL_INVAL_ALL);
+		}
 	}
 	mk_slc_flush(m, true);
 	mk_caches(m, SGX_PDS_CACHE_CSC_INV | SGX_PDS_CACHE_DSC_INV0 | SGX_PDS_CACHE_DSC_INV1);
@@ -1394,14 +1381,13 @@ static void mk_stopped(struct psp2sgx_device *sgx, const char *why)
 	psp2sgx_vm_put(x.vm);
 }
 
-/* SW_EVENT's thread: the jobs counted done signalled, the wake armed again */
-static void mk_irq(struct psp2sgx_device *sgx)
+/* Hardirq fast path: signal completed fences immediately; wake thread only for slow work. */
+static bool mk_irq_hard(struct psp2sgx_device *sgx)
 {
 	u32 *st = sgx->mk.state;
 	struct psp2sgx_job *job, *last = NULL;
-	struct psp2sgx_vm *old = NULL;
 	unsigned long flags;
-	bool report = false;
+	bool wake = false;
 
 	spin_lock_irqsave(&sgx->fence_lock, flags);
 	for (;;) {
@@ -1429,17 +1415,47 @@ static void mk_irq(struct psp2sgx_device *sgx)
 			break;
 	}
 	if (last) {
-		old = sgx->mk_prev.vm;
-		sgx->mk_prev.vm = psp2sgx_vm_get(last->vm);
-		sgx->mk_prev.seqno = last->seqno;
-		sgx->mk_prev.pid = pid_nr(last->pid);
-		memcpy(sgx->mk_prev.comm, last->comm, sizeof(sgx->mk_prev.comm));
+		if (last->vm == sgx->mk_prev.vm) {
+			sgx->mk_prev.seqno = last->seqno;
+			sgx->mk_prev.pid = pid_nr(last->pid);
+			memcpy(sgx->mk_prev.comm, last->comm, sizeof(sgx->mk_prev.comm));
+		} else if (!sgx->mk_prev.drop) {
+			sgx->mk_prev.drop = sgx->mk_prev.vm;
+			sgx->mk_prev.vm = psp2sgx_vm_get(last->vm);
+			sgx->mk_prev.seqno = last->seqno;
+			sgx->mk_prev.pid = pid_nr(last->pid);
+			memcpy(sgx->mk_prev.comm, last->comm, sizeof(sgx->mk_prev.comm));
+			if (sgx->mk_prev.drop)
+				wake = true;
+		} else {
+			wake = true;
+		}
 	}
-	report = sgx->job_time.jobs >= 2000;
+	if (sgx->job_time.jobs >= 2000)
+		wake = true;
 	/* a run that found a job after it cleared BUSY ended for this */
 	if (mk_kick_locked(sgx))
 		sgx->mk_late_kicks++;
 	spin_unlock_irqrestore(&sgx->fence_lock, flags);
+	if (READ_ONCE(st[SGX_MK_FAULT]))
+		wake = true;
+	return wake;
+}
+
+/* SW_EVENT's thread: deferred VM put, fault handling, and periodic stats report */
+static void mk_irq(struct psp2sgx_device *sgx)
+{
+	u32 *st = sgx->mk.state;
+	struct psp2sgx_vm *old;
+	unsigned long flags;
+	bool report;
+
+	spin_lock_irqsave(&sgx->fence_lock, flags);
+	old = sgx->mk_prev.drop;
+	sgx->mk_prev.drop = NULL;
+	report = sgx->job_time.jobs >= 2000;
+	spin_unlock_irqrestore(&sgx->fence_lock, flags);
+
 	psp2sgx_vm_put(old);
 	/* the microkernel stopped: the reset runs in the timeout handler */
 	if (READ_ONCE(st[SGX_MK_FAULT]))
@@ -1464,7 +1480,11 @@ static int mk_publish(struct psp2sgx_job *job, struct dma_fence *fence)
 	unsigned long flags;
 	int err;
 
-	mk_prefix(&m, vm == sgx->current_vm ? NULL : vm);
+	u32 tlb_gen = (u32)atomic_read(&vm->tlb_gen);
+	bool vm_changed = vm != sgx->current_vm;
+	bool inval_tlb = vm_changed || tlb_gen != sgx->current_tlb_gen;
+
+	mk_prefix(&m, vm_changed ? vm : NULL, inval_tlb);
 	/* in the GPU's order: the first job to run loads the free lists */
 	load = !sgx->pb.loaded && job->mk_dpm3d <= job->mk_nops;
 	if (!job->transfer)
@@ -1512,6 +1532,7 @@ static int mk_publish(struct psp2sgx_job *job, struct dma_fence *fence)
 		psp2sgx_vm_put(sgx->current_vm);
 		sgx->current_vm = psp2sgx_vm_get(vm);
 	}
+	sgx->current_tlb_gen = tlb_gen;
 
 	spin_lock_irqsave(&sgx->fence_lock, flags);
 	if (fence) {
@@ -1576,6 +1597,7 @@ static int mk_reset(struct psp2sgx_device *sgx)
 		sgx->mk_end = 0;
 		psp2sgx_vm_put(sgx->current_vm);
 		sgx->current_vm = NULL;
+		sgx->current_tlb_gen = 0;
 		err = psp2sgx_hw_init(sgx);
 	}
 	enable_irq(sgx->irq);
@@ -1681,6 +1703,8 @@ static void mk_jobs_fini(struct psp2sgx_device *sgx)
 {
 	psp2sgx_vm_put(sgx->mk_prev.vm);
 	sgx->mk_prev.vm = NULL;
+	psp2sgx_vm_put(sgx->mk_prev.drop);
+	sgx->mk_prev.drop = NULL;
 	mk_shapes_free(sgx);
 	kvfree(sgx->mk_scratch);
 	kvfree(sgx->mk_list);
@@ -1712,7 +1736,12 @@ static int mk_jobs_init(struct psp2sgx_device *sgx)
 
 /* ------------------------------------------------------------------ scheduler */
 
-/* The interrupt's thread: the microkernel has counted jobs done. */
+bool psp2sgx_job_irq_hard(struct psp2sgx_device *sgx)
+{
+	return mk_irq_hard(sgx);
+}
+
+/* The interrupt's thread: deferred VM release, fault, or stats. */
 void psp2sgx_job_irq(struct psp2sgx_device *sgx)
 {
 	mk_irq(sgx);
@@ -1747,7 +1776,6 @@ static void psp2sgx_job_put_bos(struct psp2sgx_job *job)
 		drm_gem_object_put(job->bos[i]);
 	}
 	kvfree(job->bos);
-	kvfree(job->bo_va);
 }
 
 static void psp2sgx_job_free(struct psp2sgx_job *job)
@@ -1952,14 +1980,14 @@ static int lookup_bos(struct drm_file *file, struct psp2sgx_job *job,
 	if (IS_ERR(sbos))
 		return PTR_ERR(sbos);
 	job->bos = kvcalloc(args->nr_bos, sizeof(*job->bos), GFP_KERNEL);
-	job->bo_va = kvcalloc(args->nr_bos, sizeof(*job->bo_va), GFP_KERNEL);
-	if (!job->bos || !job->bo_va) {
+	if (!job->bos) {
 		kfree(sbos);
 		return -ENOMEM;
 	}
 	job->nr_bos = args->nr_bos;
 	for (i = 0; i < args->nr_bos; i++) {
 		struct drm_gem_object *obj;
+		u32 va;
 
 		if (sbos[i].flags & ~PSP2SGX_SUBMIT_BO_WRITE) {
 			err = -EINVAL;
@@ -1971,7 +1999,7 @@ static int lookup_bos(struct drm_file *file, struct psp2sgx_job *job,
 			goto err;
 		}
 		/* keeps the mapping while the job runs, even if the handle goes */
-		err = psp2sgx_bo_map_get(to_psp2sgx_bo(obj), job->vm, &job->bo_va[i]);
+		err = psp2sgx_bo_map_get(to_psp2sgx_bo(obj), job->vm, &va);
 		if (err) {
 			drm_gem_object_put(obj);
 			goto err;
@@ -2001,13 +2029,32 @@ int psp2sgx_ioctl_submit(struct drm_device *drm, void *data,
 	u32 i;
 	int err;
 
+	void *cmds;
+
 	if (args->pad ||
 	    args->flags & ~(PSP2SGX_SUBMIT_FENCE_FD_IN | PSP2SGX_SUBMIT_FENCE_FD_OUT))
 		return -EINVAL;
+	if (args->type == PSP2SGX_JOB_TRANSFER) {
+		if (!args->nr_cmds || args->nr_cmds > PSP2SGX_MAX_TRANSFER_WORDS)
+			return -EINVAL;
+		cmds = memdup_array_user(u64_to_user_ptr(args->cmds), args->nr_cmds,
+					 sizeof(u32));
+	} else if (args->type == PSP2SGX_JOB_RENDER) {
+		if (!args->nr_cmds || args->nr_cmds > PSP2SGX_MAX_REG_OPS)
+			return -EINVAL;
+		cmds = memdup_array_user(u64_to_user_ptr(args->cmds), args->nr_cmds,
+					 sizeof(struct drm_psp2sgx_reg_op));
+	} else {
+		return -EINVAL;
+	}
+	if (IS_ERR(cmds))
+		return PTR_ERR(cmds);
 
 	job = kmem_cache_zalloc(psp2sgx_job_cache, GFP_KERNEL);
-	if (!job)
+	if (!job) {
+		kfree(cmds);
 		return -ENOMEM;
+	}
 	job->sgx = sgx;
 	job->vm = psp2sgx_vm_get(pf->vm);
 	job->pid = get_task_pid(current, PIDTYPE_TGID);
@@ -2015,11 +2062,12 @@ int psp2sgx_ioctl_submit(struct drm_device *drm, void *data,
 
 	INIT_LIST_HEAD(&job->mk_link);
 	mutex_lock(&sgx->build_lock);
-	err = build_steps(job, args);
+	err = build_steps(job, args, cmds);
 	if (!err)
 		err = mk_body(job);
 	job->steps = NULL;		/* the device's, until the next submit */
 	mutex_unlock(&sgx->build_lock);
+	kfree(cmds);
 	if (err)
 		goto err_free;
 	err = lookup_bos(file, job, args, &sbos);
@@ -2079,12 +2127,11 @@ int psp2sgx_ioctl_submit(struct drm_device *drm, void *data,
 
 	drm_sched_job_arm(&job->base);
 	fence = dma_fence_get(&job->base.s_fence->finished);
-	drm_sched_entity_push_job(&job->base);
-
 	for (i = 0; i < job->nr_bos; i++)
 		dma_resv_add_fence(job->bos[i]->resv, fence,
 				   sbos[i].flags & PSP2SGX_SUBMIT_BO_WRITE ?
 				   DMA_RESV_USAGE_WRITE : DMA_RESV_USAGE_READ);
+	drm_sched_entity_push_job(&job->base);
 	drm_exec_fini(&exec);
 	kfree(sbos);
 

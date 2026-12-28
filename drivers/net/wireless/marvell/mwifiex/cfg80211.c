@@ -289,6 +289,10 @@ mwifiex_cfg80211_update_mgmt_frame_registrations(struct wiphy *wiphy,
 		priv->mgmt_frame_mask = mask;
 		if (priv->host_mlme_reg)
 			priv->mgmt_frame_mask |= HOST_MLME_MGMT_MASK;
+		/* Firmware before feature pack 68 (e.g. Vita 14.65.9.p223)
+		 * rejects HostCmd_CMD_MGMT_FRAME_REG (0x010c). */
+		if (((priv->adapter->fw_release_number >> 8) & 0xff) < 68)
+			return;
 		mwifiex_send_cmd(priv, HostCmd_CMD_MGMT_FRAME_REG,
 				 HostCmd_ACT_GEN_SET, 0,
 				 &priv->mgmt_frame_mask, false);
@@ -876,7 +880,8 @@ static int mwifiex_deinit_priv_params(struct mwifiex_private *priv)
 
 	priv->host_mlme_reg = false;
 	priv->mgmt_frame_mask = 0;
-	if (mwifiex_send_cmd(priv, HostCmd_CMD_MGMT_FRAME_REG,
+	if (((adapter->fw_release_number >> 8) & 0xff) >= 68 &&
+	    mwifiex_send_cmd(priv, HostCmd_CMD_MGMT_FRAME_REG,
 			     HostCmd_ACT_GEN_SET, 0,
 			     &priv->mgmt_frame_mask, false)) {
 		mwifiex_dbg(adapter, ERROR,

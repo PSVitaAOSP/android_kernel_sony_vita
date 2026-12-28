@@ -1556,6 +1556,11 @@ int mwifiex_get_chan_info(struct mwifiex_private *priv,
 {
 	int status = 0;
 
+	/* Firmware before feature pack 68 (e.g. Vita 14.65.9.p223) does not
+	 * support HostCmd_CMD_STA_CONFIGURE (0x023f). */
+	if (((priv->adapter->fw_release_number >> 8) & 0xff) < 68)
+		return -EOPNOTSUPP;
+
 	status = mwifiex_send_cmd(priv, HostCmd_CMD_STA_CONFIGURE,
 				  HostCmd_ACT_GEN_GET, 0, channel_band,
 				  MWIFIEX_SYNC_CMD);

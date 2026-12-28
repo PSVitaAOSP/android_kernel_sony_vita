@@ -632,11 +632,17 @@ static int icm_probe_hw(struct vita_motion *vm)
 	vm->info[3] = 7;
 
 	/* Optional I2C1 AK09911 compass (GPIO0 pin 28 reset pulse if available) */
-	vm->ak_adap = i2c_get_adapter(1);
+	if (!vm->ak_adap) {
+		vm->ak_adap = i2c_get_adapter(1);
+		if (vm->ak_adap) {
+			ret = devm_add_action_or_reset(vm->dev, vita_motion_put_adap, vm->ak_adap);
+			if (ret) {
+				vm->ak_adap = NULL;
+				return ret;
+			}
+		}
+	}
 	if (vm->ak_adap) {
-		ret = devm_add_action_or_reset(vm->dev, vita_motion_put_adap, vm->ak_adap);
-		if (ret)
-			return ret;
 		if (vm->status) {
 			gpiod_direction_output(vm->status, 0);
 			udelay(10);

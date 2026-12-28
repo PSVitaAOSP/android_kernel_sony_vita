@@ -68,6 +68,16 @@
 	status = "okay";
 };
 
+&syscon_reg {
+	reg_usb_devkit: usb-devkit {
+		regulator-name = "usb-devkit";
+	};
+};
+
+&usb_phy {
+	vbus2-supply = <&reg_usb_devkit>;
+};
+
 &ehci0 {
 	status = "okay";
 };

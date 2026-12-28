@@ -683,6 +683,7 @@
 			reg-names = "spi", "misc", "gate";
 			resets = <&reset 66>;
 			sony,syscon = <&syscon>;
+			motion-supply = <&reg_motion>;
 			boot-gpios = <&gpio0 27 GPIO_ACTIVE_HIGH>;
 			status-gpios = <&gpio0 28 GPIO_ACTIVE_HIGH>;
 			status = "disabled";
@@ -739,6 +740,7 @@
 				 */
 				wlanbt_pwrseq: syscon-wlanbt-pwrseq {
 					compatible = "vita,syscon-wlanbt-pwrseq";
+					power-supply = <&reg_wlanbt>;
 				};
 
 				/*
@@ -748,8 +750,20 @@
 				 * loader leaves VDDA at its 444 MHz voltage
 				 * (clocks_max(), ScePervasiveVid +0x04).
 				 */
-				syscon-regulator {
+				syscon_reg: syscon-regulator {
 					compatible = "sony,vita-syscon-regulator";
+
+					/*
+					 * VDD feeds IFTU, DMAC, internal and camera buses.
+					 * Second Loader sends bus selector 6 to Vid +0xA4.
+					 * No min/max constraints until DevKit +0xA4 is verified.
+					 */
+					vdd: vdd {
+						regulator-name = "vdd";
+						regulator-always-on;
+						nvmem-cells = <&vid_vdd_boot>;
+						nvmem-cell-names = "boot-vid";
+					};
 
 					vdda: vdda {
 						regulator-name = "vdda";
@@ -792,6 +806,28 @@
 						nvmem-cell-names = "boot-vid",
 								   "boot-vid-xbar",
 								   "boot-vid-compat";
+					};
+
+					/* Peripheral power gates (Syscon 0x0887..0x089B) */
+					reg_motion: motion {
+						regulator-name = "motion";
+					};
+
+					reg_sd_power: sd-power {
+						regulator-name = "sd-power";
+					};
+
+					reg_usb_acc: usb-acc {
+						regulator-name = "usb-acc";
+					};
+
+					reg_wlanbt: wlanbt {
+						regulator-name = "wlanbt";
+					};
+
+					reg_rmr_power: rmr-power {
+						regulator-name = "rmr-power";
+						regulator-always-on;
 					};
 				};
 			};
@@ -1030,6 +1066,11 @@
 				vid_vddc_low: vid@6c {
 					reg = <0x6c 0x4>;
 				};
+
+				/* VDD boot selector 6 (Second Loader, ScePervasiveVid +0xA4) */
+				vid_vdd_boot: vid@a4 {
+					reg = <0xa4 0x4>;
+				};
 			};
 		};
 
@@ -1091,7 +1132,7 @@
 			      <0xe3102000 0x1000>,
 			      <0xe3110000 0x1000>;
 			reg-names = "misc", "reset", "gate", "pervasive2";
-			sony,syscon = <&syscon>;
+			vbus0-supply = <&reg_usb_acc>;
 			#phy-cells = <1>;
 		};
 

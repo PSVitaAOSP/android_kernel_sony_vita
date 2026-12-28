@@ -117,6 +117,18 @@
  * SceUsbServ drives GPIO1 port 3 high when bus 2 is in host mode. */
 &usb_phy {
 	bus2-enable-gpios = <&gpio1 3 GPIO_ACTIVE_HIGH>;
+	vbus2-supply = <&reg_usb_dolce>;
+};
+
+&syscon_reg {
+	reg_hdmi_cec: hdmi-cec {
+		regulator-name = "hdmi-cec";
+		regulator-always-on;
+	};
+
+	reg_usb_dolce: usb-dolce {
+		regulator-name = "usb-dolce";
+	};
 };
 
 &udc2 {

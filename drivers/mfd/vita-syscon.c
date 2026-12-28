@@ -37,12 +37,12 @@ static const struct mfd_cell vita_syscon_devs[] = {
 		.of_compatible = "vita,syscon-rtc"
 	},
 	{
-		.name = "vita-syscon-wlanbt-pwrseq",
-		.of_compatible = "vita,syscon-wlanbt-pwrseq"
-	},
-	{
 		.name = "vita-syscon-regulator",
 		.of_compatible = "sony,vita-syscon-regulator"
+	},
+	{
+		.name = "vita-syscon-wlanbt-pwrseq",
+		.of_compatible = "vita,syscon-wlanbt-pwrseq"
 	},
 	{
 		.name = "vita-syscon-battery",

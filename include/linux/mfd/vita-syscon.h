@@ -34,6 +34,7 @@ struct spi_device;
 
 /* Bits of a reply's status byte (SYSCON_RX_STATUS_LO), as SceSyscon reads them */
 #define SYSCON_MODE_POWER_ONLINE	BIT(3)	/* an AC adapter or USB power */
+#define SYSCON_MODE_DOWNLOADER		BIT(6)	/* Ernie downloader mode */
 
 #define SYSCON_RESET_TYPE_POWEROFF	0
 #define SYSCON_RESET_TYPE_SUSPEND	1

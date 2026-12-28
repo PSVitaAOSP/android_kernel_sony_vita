@@ -94,6 +94,21 @@
 	status = "okay";
 };
 
+&syscon_reg {
+	reg_hdmi_cec: hdmi-cec {
+		regulator-name = "hdmi-cec";
+		regulator-always-on;
+	};
+
+	reg_usb_devkit: usb-devkit {
+		regulator-name = "usb-devkit";
+	};
+};
+
+&usb_phy {
+	vbus2-supply = <&reg_usb_devkit>;
+};
+
 /* Wolfson's WM8962: customer ID 0, revision D on the DevKit */
 &i2c0 {
 	cam_back: camera-sensor@3a {

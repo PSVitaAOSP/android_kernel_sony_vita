@@ -15,15 +15,14 @@
 #include <linux/gpio/consumer.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
-#include <linux/mfd/vita-syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
+#include <linux/regulator/consumer.h>
 #include <linux/soc/sony/vita-usb.h>
-#include <linux/spi/spi.h>
 #include <linux/spinlock.h>
 
 DEFINE_SPINLOCK(vita_usb_perv_lock);
@@ -42,10 +41,6 @@ EXPORT_SYMBOL_GPL(vita_usb_perv_lock);
 #define USB_MASK_ALL		(USB_BIT_HOST | USB_BIT_DEV | USB_BIT_PHY)
 #define USB_MASK_HOST		(USB_BIT_HOST | USB_BIT_PHY)
 
-#define SYSCON_CMD_ACC_POWER		0x0889
-#define SYSCON_CMD_DEVKIT_USB_POWER	0x089c
-#define SYSCON_CMD_DOLCE_USB_POWER	0x08c5
-
 struct vita_usb_phy_ctrl;
 
 struct vita_usb_phy_port {
@@ -60,7 +55,8 @@ struct vita_usb_phy_ctrl {
 	void __iomem *rst;
 	void __iomem *gate;
 	void __iomem *p2;
-	struct vita_syscon *syscon;
+	struct regulator *vbus[VITA_USB_BUSES];
+	u32 vbus_on_mask;
 	struct gpio_desc *bus2_en;
 	spinlock_t lock;
 	u32 powered_mask;
@@ -79,19 +75,18 @@ static void __iomem *map_shared(struct platform_device *pdev, const char *name)
 
 static void vita_usb_vbus(struct vita_usb_phy_ctrl *c, unsigned int bus, bool on)
 {
-	u32 hw;
-
-	if (!c->syscon)
+	if (bus >= VITA_USB_BUSES || !c->vbus[bus])
 		return;
-	hw = c->syscon->hardware_info & 0xff0000u;
-	if (bus == 0) {
-		c->syscon->short_command_write(c->syscon, SYSCON_CMD_ACC_POWER, on ? 1 : 0, 2);
-	} else if (bus == 2) {
-		u16 cmd = (c->syscon->hardware_flags[0] & 0x08) ?
-			  SYSCON_CMD_DOLCE_USB_POWER :
-			  (hw <= 0x600000u ? SYSCON_CMD_DEVKIT_USB_POWER : 0);
-		if (cmd)
-			c->syscon->short_command_write(c->syscon, cmd, on ? 1 : 0, 2);
+	if (on) {
+		if (!(c->vbus_on_mask & BIT(bus))) {
+			if (!regulator_enable(c->vbus[bus]))
+				c->vbus_on_mask |= BIT(bus);
+		}
+	} else {
+		if (c->vbus_on_mask & BIT(bus)) {
+			regulator_disable(c->vbus[bus]);
+			c->vbus_on_mask &= ~BIT(bus);
+		}
 	}
 }
 
@@ -194,7 +189,6 @@ static struct phy *vita_usb_phy_xlate(struct device *dev, const struct of_phandl
 static int vita_usb_phy_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
-	struct device_node *np;
 	struct vita_usb_phy_ctrl *c;
 	struct phy_provider *prov;
 	unsigned int i;
@@ -232,20 +226,17 @@ static int vita_usb_phy_probe(struct platform_device *pdev)
 		phy_set_drvdata(c->ports[i].phy, &c->ports[i]);
 	}
 
-	np = of_parse_phandle(dev->of_node, "sony,syscon", 0);
-	if (np) {
-		struct device *sdev = bus_find_device(&spi_bus_type, NULL, np,
-						      device_match_of_node);
-		of_node_put(np);
-		if (!sdev)
-			return -EPROBE_DEFER;
-		c->syscon = dev_get_drvdata(sdev);
-		if (!c->syscon) {
-			put_device(sdev);
-			return -EPROBE_DEFER;
-		}
-		device_link_add(dev, sdev, DL_FLAG_AUTOREMOVE_CONSUMER);
-		put_device(sdev);
+	c->vbus[0] = devm_regulator_get_optional(dev, "vbus0");
+	if (IS_ERR(c->vbus[0])) {
+		if (PTR_ERR(c->vbus[0]) != -ENODEV)
+			return PTR_ERR(c->vbus[0]);
+		c->vbus[0] = NULL;
+	}
+	c->vbus[2] = devm_regulator_get_optional(dev, "vbus2");
+	if (IS_ERR(c->vbus[2])) {
+		if (PTR_ERR(c->vbus[2]) != -ENODEV)
+			return PTR_ERR(c->vbus[2]);
+		c->vbus[2] = NULL;
 	}
 
 	prov = devm_of_phy_provider_register(dev, vita_usb_phy_xlate);

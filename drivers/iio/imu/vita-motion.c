@@ -43,6 +43,7 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
+#include <linux/regulator/consumer.h>
 #include <linux/iio/buffer.h>
 #include <linux/iio/iio.h>
 #include <linux/iio/kfifo_buf.h>
@@ -74,7 +75,6 @@
 #define PERV_GATE_SPI1		0x108
 #define PERV_MISC_MOTION	0x188
 
-#define SYSCON_CMD_MOTION_POWER	0x887
 #define SYSCON_CMD_DEVICE_RESET	0x88f
 #define SYSCON_DEVICE_MOTION	2
 
@@ -146,6 +146,8 @@ struct vita_motion {
 	struct gpio_desc *boot;
 	struct gpio_desc *status;
 	struct vita_syscon *syscon;
+	struct regulator *vdd;
+	bool powered;
 	struct iio_dev *iio[VM_SENSORS];
 	struct mutex run_lock;		/* the poller and its users */
 	unsigned int users;
@@ -347,20 +349,26 @@ static void vm_power_off(struct vita_motion *vm)
 	vm_rmw(vm->misc + PERV_MISC_MOTION, 0, 1);
 	reset_control_assert(vm->rst);
 	gpiod_set_value(vm->boot, 0);
-	vm_syscon(vm, SYSCON_CMD_MOTION_POWER, 0, 2);
+	if (vm->powered) {
+		regulator_disable(vm->vdd);
+		vm->powered = false;
+	}
 }
 
 static int vm_power_on(struct vita_motion *vm)
 {
 	int ret;
 
-	ret = vm_syscon(vm, SYSCON_CMD_MOTION_POWER, 1, 2);
-	if (ret)
-		return ret;
+	if (!vm->powered) {
+		ret = regulator_enable(vm->vdd);
+		if (ret)
+			return ret;
+		vm->powered = true;
+	}
 	gpiod_set_value(vm->boot, 1);
 	ret = reset_control_deassert(vm->rst);
 	if (ret)
-		return ret;
+		goto err_off;
 	vm_rmw(vm->gate + PERV_GATE_SPI1, 0, 1);
 	writel(0x30001, vm->spi + SPI_CTL);
 	writel(6, vm->spi + SPI_CLKDIV);
@@ -371,10 +379,18 @@ static int vm_power_on(struct vita_motion *vm)
 	vm_rmw(vm->misc + PERV_MISC_MOTION, 1, 0);
 	ret = vm_syscon(vm, SYSCON_CMD_DEVICE_RESET, SYSCON_DEVICE_MOTION << 8, 3);
 	if (ret)
-		return ret;
+		goto err_off;
 	usleep_range(2000, 2100);
 	ret = vm_syscon(vm, SYSCON_CMD_DEVICE_RESET, 1 | SYSCON_DEVICE_MOTION << 8, 3);
+	if (ret)
+		goto err_off;
 	msleep(80);
+	return 0;
+
+err_off:
+	gpiod_set_value(vm->boot, 0);
+	regulator_disable(vm->vdd);
+	vm->powered = false;
 	return ret;
 }
 
@@ -1298,6 +1314,9 @@ static int vm_probe(struct platform_device *pdev)
 	vm->status = devm_gpiod_get(dev, "status", GPIOD_IN);
 	if (IS_ERR(vm->status))
 		return PTR_ERR(vm->status);
+	vm->vdd = devm_regulator_get(dev, "motion");
+	if (IS_ERR(vm->vdd))
+		return dev_err_probe(dev, PTR_ERR(vm->vdd), "no motion supply\n");
 
 	if ((vm->syscon->hardware_info & 0xff0000u) == 0x820000u) {
 		vm->is_icm = true;

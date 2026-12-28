@@ -33,29 +33,23 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/regulator/consumer.h>
 
 #include "pwrseq.h"
 
-#define SYSCON_CMD_WIRELESS_POWER	0x88A
 #define SYSCON_CMD_DEVICE_RESET		0x88F
 #define SYSCON_DEVICE_WLANBT		0x10
 
 struct mmc_pwrseq_vita_wlanbt {
 	struct mmc_pwrseq pwrseq;
 	struct vita_syscon *syscon;
+	struct regulator *power;
 	struct clk *ext_clk;
 	bool clk_enabled;
+	bool powered;
 };
 
 #define to_pwrseq_vita(p) container_of(p, struct mmc_pwrseq_vita_wlanbt, pwrseq)
-
-static int vita_wlanbt_power(struct mmc_pwrseq_vita_wlanbt *pwrseq, bool on)
-{
-	/* One data byte (length 2 includes the checksum) */
-	return pwrseq->syscon->short_command_write(pwrseq->syscon,
-						  SYSCON_CMD_WIRELESS_POWER,
-						  on, 2);
-}
 
 static int vita_wlanbt_reset_release(struct mmc_pwrseq_vita_wlanbt *pwrseq,
 				     bool release)
@@ -79,9 +73,13 @@ static void mmc_pwrseq_vita_wlanbt_pre_power_on(struct mmc_host *host)
 		usleep_range(5000, 6000);
 	}
 
-	ret = vita_wlanbt_power(pwrseq, true);
-	if (ret < 0)
-		dev_err(dev, "Syscon wireless power on failed: %d\n", ret);
+	if (!pwrseq->powered) {
+		ret = regulator_enable(pwrseq->power);
+		if (ret < 0)
+			dev_err(dev, "Syscon wireless power on failed: %d\n", ret);
+		else
+			pwrseq->powered = true;
+	}
 
 	ret = vita_wlanbt_reset_release(pwrseq, false);
 	if (ret < 0)
@@ -108,7 +106,10 @@ static void mmc_pwrseq_vita_wlanbt_power_off(struct mmc_host *host)
 	struct mmc_pwrseq_vita_wlanbt *pwrseq = to_pwrseq_vita(host->pwrseq);
 
 	vita_wlanbt_reset_release(pwrseq, false);
-	vita_wlanbt_power(pwrseq, false);
+	if (pwrseq->powered) {
+		regulator_disable(pwrseq->power);
+		pwrseq->powered = false;
+	}
 
 	if (pwrseq->clk_enabled) {
 		clk_disable_unprepare(pwrseq->ext_clk);
@@ -138,6 +139,11 @@ static int mmc_pwrseq_vita_wlanbt_probe(struct platform_device *pdev)
 	pwrseq->syscon = dev_get_drvdata(dev->parent);
 	if (!pwrseq->syscon)
 		return -EPROBE_DEFER;
+
+	pwrseq->power = devm_regulator_get(dev, "power");
+	if (IS_ERR(pwrseq->power))
+		return dev_err_probe(dev, PTR_ERR(pwrseq->power),
+				     "failed to get power supply\n");
 
 	pwrseq->ext_clk = devm_clk_get_optional(dev, "ext_clock");
 	if (IS_ERR(pwrseq->ext_clk))

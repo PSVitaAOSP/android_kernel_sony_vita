@@ -25,7 +25,15 @@
 #include <linux/slab.h>
 #include <linux/soc/sony/vita-vid.h>
 
-#define SYSCON_CMD_SET_VOLTAGE	0x088e
+#define SYSCON_CMD_SET_VOLTAGE		0x088e
+#define SYSCON_CMD_HDMI_CEC_POWER	0x0886
+#define SYSCON_CMD_MOTION_POWER		0x0887
+#define SYSCON_CMD_SD_POWER		0x0888
+#define SYSCON_CMD_ACC_POWER		0x0889
+#define SYSCON_CMD_WIRELESS_POWER	0x088a
+#define SYSCON_CMD_RMR_POWER		0x089b
+#define SYSCON_CMD_DEVKIT_USB_POWER	0x089c
+#define SYSCON_CMD_DOLCE_USB_POWER	0x08c5
 
 #define VITA_RAIL_MIN_VALUE	0x4d
 #define VITA_RAIL_MAX_VALUE	0x8a
@@ -40,9 +48,29 @@ enum vita_rail {
 	VITA_RAIL_COUNT,
 };
 
+enum vita_gate {
+	VITA_GATE_HDMI_CEC,	/* ADV7533 CDC HPD input (ksceSysconCtrlHdmiCecPower) */
+	VITA_GATE_MOTION,	/* motion sensor (Barkley) power */
+	VITA_GATE_SD_POWER,	/* GameCard slot reader power (ksceSysconCtrlSdPower) */
+	VITA_GATE_USB_ACC,	/* accessory / USB0 VBUS (ksceSysconCtrlAccPower) */
+	VITA_GATE_WLANBT,	/* Marvell 88W8787 WLAN/BT supply */
+	VITA_GATE_RMR_POWER,	/* removable media / memory card power (ksceSysconCtrlRMRPower) */
+	VITA_GATE_USB_DEVKIT,	/* DevKit/PCH-1000 USB2 VBUS (ksceSysconCtrlDevKitUsbPower) */
+	VITA_GATE_USB_DOLCE,	/* PS TV USB2 power (ksceSysconCtrlDolceUsbPower) */
+	VITA_GATE_COUNT,
+};
+
+struct vita_gate_desc {
+	unsigned int id;
+	const char *name;
+	u16 cmd;
+	bool skip_downloader;
+};
+
 struct vita_syscon_regulator {
 	struct vita_syscon *syscon;
 	unsigned int value[VITA_RAIL_COUNT];	/* 0: not set yet */
+	bool gate_enabled[VITA_GATE_COUNT];
 };
 
 static unsigned int vita_rail_encode(struct vita_syscon *syscon,
@@ -108,6 +136,76 @@ static const struct regulator_desc vita_rails[] = {
 	VITA_RAIL(VITA_RAIL_VDDG, "vddg"),
 };
 
+static const struct vita_gate_desc vita_gates[VITA_GATE_COUNT] = {
+	[VITA_GATE_HDMI_CEC]   = { VITA_GATE_HDMI_CEC,   "hdmi-cec",   SYSCON_CMD_HDMI_CEC_POWER,   false },
+	[VITA_GATE_MOTION]     = { VITA_GATE_MOTION,     "motion",     SYSCON_CMD_MOTION_POWER,     false },
+	[VITA_GATE_SD_POWER]   = { VITA_GATE_SD_POWER,   "sd-power",   SYSCON_CMD_SD_POWER,         true  },
+	[VITA_GATE_USB_ACC]    = { VITA_GATE_USB_ACC,    "usb-acc",    SYSCON_CMD_ACC_POWER,        false },
+	[VITA_GATE_WLANBT]     = { VITA_GATE_WLANBT,     "wlanbt",     SYSCON_CMD_WIRELESS_POWER,   false },
+	[VITA_GATE_RMR_POWER]  = { VITA_GATE_RMR_POWER,  "rmr-power",  SYSCON_CMD_RMR_POWER,        true  },
+	[VITA_GATE_USB_DEVKIT] = { VITA_GATE_USB_DEVKIT, "usb-devkit", SYSCON_CMD_DEVKIT_USB_POWER, false },
+	[VITA_GATE_USB_DOLCE]  = { VITA_GATE_USB_DOLCE,  "usb-dolce",  SYSCON_CMD_DOLCE_USB_POWER,  false },
+};
+
+static int vita_gate_set(struct regulator_dev *rdev, bool on)
+{
+	struct vita_syscon_regulator *vreg = rdev_get_drvdata(rdev);
+	const struct vita_gate_desc *g = &vita_gates[rdev_get_id(rdev)];
+	int ret;
+
+	if (g->skip_downloader && (vreg->syscon->mode & SYSCON_MODE_DOWNLOADER))
+		return 0;
+
+	ret = vreg->syscon->short_command_write(vreg->syscon, g->cmd, on ? 1 : 0, 2);
+	if (!ret)
+		vreg->gate_enabled[g->id] = on;
+	return ret;
+}
+
+static int vita_gate_enable(struct regulator_dev *rdev)
+{
+	return vita_gate_set(rdev, true);
+}
+
+static int vita_gate_disable(struct regulator_dev *rdev)
+{
+	return vita_gate_set(rdev, false);
+}
+
+static int vita_gate_is_enabled(struct regulator_dev *rdev)
+{
+	struct vita_syscon_regulator *vreg = rdev_get_drvdata(rdev);
+
+	return vreg->gate_enabled[rdev_get_id(rdev)];
+}
+
+static const struct regulator_ops vita_gate_ops = {
+	.enable = vita_gate_enable,
+	.disable = vita_gate_disable,
+	.is_enabled = vita_gate_is_enabled,
+};
+
+#define VITA_GATE(_id, _name)				\
+	[_id] = {					\
+		.name = _name,				\
+		.of_match = _name,			\
+		.id = _id,				\
+		.ops = &vita_gate_ops,			\
+		.type = REGULATOR_VOLTAGE,		\
+		.owner = THIS_MODULE,			\
+	}
+
+static const struct regulator_desc vita_gate_descs[VITA_GATE_COUNT] = {
+	VITA_GATE(VITA_GATE_HDMI_CEC,   "hdmi-cec"),
+	VITA_GATE(VITA_GATE_MOTION,     "motion"),
+	VITA_GATE(VITA_GATE_SD_POWER,   "sd-power"),
+	VITA_GATE(VITA_GATE_USB_ACC,    "usb-acc"),
+	VITA_GATE(VITA_GATE_WLANBT,     "wlanbt"),
+	VITA_GATE(VITA_GATE_RMR_POWER,  "rmr-power"),
+	VITA_GATE(VITA_GATE_USB_DEVKIT, "usb-devkit"),
+	VITA_GATE(VITA_GATE_USB_DOLCE,  "usb-dolce"),
+};
+
 /*
  * The value the boot loader set a rail to, or 0 if the node does not say: the
  * highest voltage of its "boot-vid" cells (several where ScePower takes the
@@ -132,7 +230,7 @@ static int vita_rail_boot_value(struct device *dev, const char *name,
 		return dev_err_probe(dev, ret, "%s: cannot read the boot voltage ID\n",
 				     name);
 
-	if (vid > 0 && VITA_VID_REF_VALUE - vid >= VITA_RAIL_MIN_VALUE)
+	if (vid <= VITA_VID_REF_VALUE - VITA_RAIL_MIN_VALUE)
 		*value = VITA_VID_REF_VALUE - vid;
 	else
 		dev_warn(dev, "%s: boot voltage ID 0x%x ignored\n", name, vid);
@@ -166,6 +264,21 @@ static int vita_syscon_regulator_probe(struct platform_device *pdev)
 			return dev_err_probe(&pdev->dev, PTR_ERR(rdev),
 					     "cannot register %s\n",
 					     vita_rails[i].name);
+	}
+
+	for (i = 0; i < ARRAY_SIZE(vita_gates); i++) {
+		struct device_node *np __free(device_node) =
+			of_get_child_by_name(pdev->dev.of_node, vita_gates[i].name);
+		struct regulator_dev *rdev;
+
+		if (!np || !of_device_is_available(np))
+			continue;
+
+		rdev = devm_regulator_register(&pdev->dev, &vita_gate_descs[i], &config);
+		if (IS_ERR(rdev))
+			return dev_err_probe(&pdev->dev, PTR_ERR(rdev),
+					     "cannot register %s\n",
+					     vita_gates[i].name);
 	}
 
 	return 0;

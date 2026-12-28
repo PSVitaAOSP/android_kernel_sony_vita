@@ -81,6 +81,15 @@
 	status = "okay";
 };
 
+/* Bus 0 USB host (top accessory port): standard EHCI + OHCI */
+&ehci0 {
+	status = "okay";
+};
+
+&ohci0 {
+	status = "okay";
+};
+
 &motion {
 	status = "okay";
 };
@@ -165,6 +174,8 @@
 		reg-names = "main", "edid", "cec", "packet";
 		interrupt-parent = <&gpio0>;
 		interrupts = <13 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&baseclk VITA_CLK_CEC>;
+		clock-names = "cec";
 		adi,dsi-lanes = <3>;
 		#sound-dai-cells = <1>;
 

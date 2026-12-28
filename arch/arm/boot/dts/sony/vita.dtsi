@@ -723,6 +723,11 @@
 					compatible = "sony,vita-syscon-battery";
 				};
 
+				/* Syscon-controlled charge and PS button PWM LEDs */
+				syscon_leds: syscon-leds {
+					compatible = "sony,vita-syscon-leds";
+				};
+
 				/*
 				 * WLAN/BT module supply (Syscon command 0x88A) and
 				 * reset (command 0x88F, device 0x10), as SceWlanBt
@@ -1030,6 +1035,106 @@
 				     <GIC_SPI 139 IRQ_TYPE_LEVEL_HIGH>;	/* ID 171 */
 			interrupt-names = "udc", "dma", "vbus";
 			vita,usb-bus = <2>;
+		};
+
+		/*
+		 * USB Host PHY & EHCI/OHCI controllers (buses 0-2, usbserv.skprx 3.65).
+		 * Each 4 KiB host block exposes standard EHCI at +0x000 and OHCI at +0x200.
+		 */
+		usb_phy: usb-phy@e3100084 {
+			compatible = "sony,vita-usb-phy";
+			reg = <0xe3100000 0x1000>,
+			      <0xe3101000 0x1000>,
+			      <0xe3102000 0x1000>,
+			      <0xe3110000 0x1000>;
+			reg-names = "misc", "reset", "gate", "pervasive2";
+			sony,syscon = <&syscon>;
+			#phy-cells = <1>;
+		};
+
+		ehci0: usb@e40e0000 {
+			compatible = "generic-ehci";
+			reg = <0xe40e0000 0x200>;
+			interrupts = <GIC_SPI 114 IRQ_TYPE_LEVEL_HIGH>;	/* ID 146 */
+			phys = <&usb_phy 0>;
+			status = "disabled";
+		};
+
+		ohci0: usb@e40e0200 {
+			compatible = "generic-ohci";
+			reg = <0xe40e0200 0x200>;
+			interrupts = <GIC_SPI 113 IRQ_TYPE_LEVEL_HIGH>;	/* ID 145 */
+			phys = <&usb_phy 0>;
+			status = "disabled";
+		};
+
+		ehci1: usb@e40b0000 {
+			compatible = "generic-ehci";
+			reg = <0xe40b0000 0x200>;
+			interrupts = <GIC_SPI 116 IRQ_TYPE_LEVEL_HIGH>;	/* ID 148 */
+			phys = <&usb_phy 1>;
+			status = "disabled";
+		};
+
+		ohci1: usb@e40b0200 {
+			compatible = "generic-ohci";
+			reg = <0xe40b0200 0x200>;
+			interrupts = <GIC_SPI 115 IRQ_TYPE_LEVEL_HIGH>;	/* ID 147 */
+			phys = <&usb_phy 1>;
+			status = "disabled";
+		};
+
+		ehci2: usb@e4020000 {
+			compatible = "generic-ehci";
+			reg = <0xe4020000 0x200>;
+			interrupts = <GIC_SPI 118 IRQ_TYPE_LEVEL_HIGH>;	/* ID 150 */
+			phys = <&usb_phy 2>;
+			status = "disabled";
+		};
+
+		ohci2: usb@e4020200 {
+			compatible = "generic-ohci";
+			reg = <0xe4020200 0x200>;
+			interrupts = <GIC_SPI 117 IRQ_TYPE_LEVEL_HIGH>;	/* ID 149 */
+			phys = <&usb_phy 2>;
+			status = "disabled";
+		};
+
+		/* DMAC0-3: general-purpose memory copy & fill controllers (2 ch each) */
+		dmac0: dmac@e3000000 {
+			compatible = "sony,vita-dmac";
+			reg = <0xe3000000 0x1000>;
+			interrupts = <GIC_SPI 80 IRQ_TYPE_LEVEL_HIGH>,	/* ID 112 */
+				     <GIC_SPI 81 IRQ_TYPE_LEVEL_HIGH>;	/* ID 113 */
+		};
+
+		dmac1: dmac@e3010000 {
+			compatible = "sony,vita-dmac";
+			reg = <0xe3010000 0x1000>;
+			interrupts = <GIC_SPI 82 IRQ_TYPE_LEVEL_HIGH>,	/* ID 114 */
+				     <GIC_SPI 83 IRQ_TYPE_LEVEL_HIGH>;	/* ID 115 */
+		};
+
+		dmac2: dmac@e5000000 {
+			compatible = "sony,vita-dmac";
+			reg = <0xe5000000 0x1000>;
+			interrupts = <GIC_SPI 84 IRQ_TYPE_LEVEL_HIGH>,	/* ID 116 */
+				     <GIC_SPI 85 IRQ_TYPE_LEVEL_HIGH>;	/* ID 117 */
+		};
+
+		dmac3: dmac@e5010000 {
+			compatible = "sony,vita-dmac";
+			reg = <0xe5010000 0x1000>;
+			interrupts = <GIC_SPI 86 IRQ_TYPE_LEVEL_HIGH>,	/* ID 118 */
+				     <GIC_SPI 87 IRQ_TYPE_LEVEL_HIGH>;	/* ID 119 */
+		};
+
+		/* DMAC5: hardware AES/SHA/HMAC crypto & TRNG engine (BaseClk +0x1F0) */
+		dmac5: crypto@e0410000 {
+			compatible = "sony,vita-dmac5";
+			reg = <0xe0410000 0x1000>,
+			      <0xe3103000 0x1000>;
+			interrupts = <GIC_SPI 92 IRQ_TYPE_LEVEL_HIGH>;	/* ID 124 */
 		};
 
 		/*

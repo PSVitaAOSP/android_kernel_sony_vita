@@ -77,6 +77,8 @@
 		reg-names = "main", "edid", "cec", "packet";
 		interrupt-parent = <&gpio0>;
 		interrupts = <13 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&baseclk VITA_CLK_CEC>;
+		clock-names = "cec";
 		adi,dsi-lanes = <3>;
 
 		ports {
@@ -94,9 +96,26 @@
 	};
 };
 
-/* udcd leaves bus 2 alone on the PlayStation TV (udcd.skprx 0x810082a0). */
+/* udcd leaves bus 2 alone on the PlayStation TV (udcd.skprx 0x810082a0).
+ * Bus 0 feeds the rear USB-A port; bus 2 hosts the on-board USB Ethernet NIC. */
 &udc2 {
 	status = "disabled";
+};
+
+&ehci0 {
+	status = "okay";
+};
+
+&ohci0 {
+	status = "okay";
+};
+
+&ehci2 {
+	status = "okay";
+};
+
+&ohci2 {
+	status = "okay";
 };
 
 /* No battery in the PlayStation TV */

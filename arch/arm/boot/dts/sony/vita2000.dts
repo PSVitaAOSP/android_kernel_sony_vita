@@ -59,6 +59,30 @@
 		compatible = "sony,vita-lcd-backlight";
 		reg = <0x64>;
 	};
+
+	cam_front: camera-sensor@3a {
+		compatible = "ovti,ov7735";
+		reg = <0x3a>;
+	};
+};
+
+/* Retail PCH-2000: camera n is on port n (front=0 on i2c1/GPIO0 10, back=1 on i2c0/GPIO0 11) */
+&camera {
+	status = "okay";
+
+	port@0 {
+		reg = <0>;
+		sony,camera = <0>;
+		sony,sensor = <&cam_front>;
+		powerdown-gpios = <&gpio0 10 GPIO_ACTIVE_HIGH>;
+	};
+
+	port@1 {
+		reg = <1>;
+		sony,camera = <1>;
+		sony,sensor = <&cam_back>;
+		powerdown-gpios = <&gpio0 11 GPIO_ACTIVE_HIGH>;
+	};
 };
 
 /*
@@ -70,4 +94,46 @@
 &udc2 {
 	vbus-gpios = <&gpio0 5 GPIO_ACTIVE_LOW>;
 	enable-gpios = <&gpio1 3 GPIO_ACTIVE_HIGH>;
+};
+
+&motion {
+	status = "okay";
+};
+
+&i2c0 {
+	cam_back: camera-sensor@3a {
+		compatible = "ovti,ov7735";
+		reg = <0x3a>;
+	};
+
+	codec: audio-codec@1a {
+		compatible = "wlf,wm8962";
+		reg = <0x1a>;
+		#sound-dai-cells = <0>;
+		mic-cfg = <0x5201>;
+	};
+};
+
+/ {
+	sound {
+		compatible = "simple-audio-card";
+		simple-audio-card,name = "vita";
+		simple-audio-card,format = "i2s";
+		simple-audio-card,bitclock-master = <&sound_cpu>;
+		simple-audio-card,frame-master = <&sound_cpu>;
+		simple-audio-card,widgets = "Speaker", "Speakers", "Headphone", "Headphones",
+					    "Microphone", "Built-in Mic", "Microphone", "Headset Mic";
+		simple-audio-card,routing = "Speakers", "SPKOUTL", "Speakers", "SPKOUTR",
+					    "Headphones", "HPOUTL", "Headphones", "HPOUTR",
+					    "IN1L", "Built-in Mic", "IN1R", "Headset Mic";
+
+		sound_cpu: simple-audio-card,cpu {
+			sound-dai = <&audio 0>;
+		};
+
+		simple-audio-card,codec {
+			sound-dai = <&codec>;
+			system-clock-frequency = <24576000>;
+		};
+	};
 };

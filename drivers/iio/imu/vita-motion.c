@@ -39,8 +39,10 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/bitrev.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
+#include <linux/i2c.h>
 #include <linux/iio/buffer.h>
 #include <linux/iio/iio.h>
 #include <linux/iio/kfifo_buf.h>
@@ -80,6 +82,7 @@
 #define POLL_US			8000	/* SceMotionDev's period, the fastest here */
 #define GYRO_US			2000	/* each slot's gyroscope sample */
 #define ACCEL_US		10000	/* every fifth slot's accelerometer sample */
+#define MAG_US			10000	/* Barkley AK8975 / PCH-2000 AK09911 rate */
 #define SLOWEST_US		1000000
 #define BLOCK_MAX		0x200
 #define CALIB_HEADER		12
@@ -96,9 +99,29 @@
 #define SLOT_FIELD4		BIT(0)
 #define SLOT_GYRO		BIT(1)
 #define SLOT_ACCEL		BIT(2)
-#define SLOT_FIELD3		BIT(3)
+#define SLOT_MAG		BIT(3)
 
-enum { VM_ACCEL, VM_GYRO, VM_SENSORS };
+/* PCH-2000 variant 0x820000: SPI1 ICM-20608 + I2C1 AK09911 (7-bit 0x0c) */
+#define ICM_WHO_AM_I		0x75
+#define ICM_WHO_AM_I_VAL	0xaf
+#define ICM_SMPLRT_DIV		0x19
+#define ICM_CONFIG		0x1a
+#define ICM_GYRO_CONFIG		0x1b
+#define ICM_ACCEL_CONFIG	0x1c
+#define ICM_FIFO_EN		0x23
+#define ICM_USER_CTRL		0x6a
+#define ICM_PWR_MGMT_1		0x6b
+#define ICM_FIFO_COUNTH		0x72
+#define ICM_FIFO_R_W		0x74
+
+#define AK09911_ADDR		0x0c
+#define AK09911_WIA1		0x00
+#define AK09911_ST1		0x10
+#define AK09911_HXL		0x11
+#define AK09911_CNTL2		0x31
+#define AK09911_ASAX		0x60
+
+enum { VM_ACCEL, VM_GYRO, VM_MAG, VM_SENSORS };
 
 struct vita_motion;
 
@@ -126,6 +149,13 @@ struct vita_motion {
 	struct iio_dev *iio[VM_SENSORS];
 	struct mutex run_lock;		/* the poller and its users */
 	unsigned int users;
+	bool mag_enabled;		/* true while VM_MAG buffer is active */
+	bool is_icm;			/* PCH-2000 0x820000: SPI1 ICM-20608 + I2C1 AK09911 */
+	struct i2c_adapter *ak_adap;
+	u8 ak_asa[3];
+	bool ak_present;
+	u32 icm_acc_sum[3];
+	u8 icm_acc_cnt;
 	struct task_struct *poller;
 	struct mutex lock;		/* the link and the samples below */
 	u8 tx[FRAME];
@@ -383,13 +413,359 @@ static int vm_start(struct vita_motion *vm)
 
 static int vm_run(struct vita_motion *vm)
 {
-	const u8 mode[] = { CMD_MODE, 3, vm->mode }, run[] = { CMD_RUN, 3, 1 };
+	const u8 mode[] = { CMD_MODE, 3, vm->mode };
+	const u8 run[] = { CMD_RUN, 3, vm->mag_enabled ? 0 : 1 };
 	int ret;
 
 	mutex_lock(&vm->lock);
 	ret = vm_send(vm, mode, sizeof(mode)) ?: vm_send(vm, run, sizeof(run));
 	mutex_unlock(&vm->lock);
 	return ret;
+}
+
+static int vm_set_barkley_state(struct vita_motion *vm, u8 state)
+{
+	const u8 run[] = { CMD_RUN, 3, state };
+	int ret;
+
+	mutex_lock(&vm->lock);
+	ret = vm_send(vm, run, sizeof(run));
+	mutex_unlock(&vm->lock);
+	return ret;
+}
+
+/* ---- PCH-2000 (0x820000): SPI1 bit-reversed ICM-20608 + I2C1 AK09911 ---- */
+
+static int icm_spi_xfer(struct vita_motion *vm, const u8 *tx, u8 *rx, int len)
+{
+	void __iomem *spi = vm->spi;
+	int i, ret = 0, stop;
+	u32 v;
+
+	vm_rmw(vm->gate + PERV_GATE_SPI1, 0, 1);
+	vm_rmw(spi + SPI_FLUSH, 0, 2);
+	vm_rmw(spi + SPI_FLUSH, 0, 1);
+	for (i = 0; i < len; i++)
+		writel(bitrev8(tx[i]), spi + SPI_TXFIFO);
+	writel(1, spi + SPI_START);
+	ret = readl_poll_timeout_atomic(spi + SPI_START, v, v & 1, 1, 1000);
+	if (ret)
+		goto end;
+	ret = readl_poll_timeout(spi + SPI_TXCOUNT, v, !v, 50, 10000);
+	if (ret)
+		goto end;
+	for (i = 0; i < len; i++) {
+		ret = readl_poll_timeout(spi + SPI_RXCOUNT, v, v, 20, 5000);
+		if (ret)
+			goto end;
+		rx[i] = bitrev8(readl(spi + SPI_RXFIFO) & 0xff);
+	}
+end:
+	writel(0, spi + SPI_START);
+	stop = readl_poll_timeout_atomic(spi + SPI_START, v, !(v & 1), 1, 1000);
+	vm_rmw(vm->gate + PERV_GATE_SPI1, 1, 0);
+	return ret ?: stop;
+}
+
+static int icm_write_reg(struct vita_motion *vm, u8 reg, u8 val)
+{
+	u8 tx[2] = { reg & 0x7f, val }, rx[2];
+
+	return icm_spi_xfer(vm, tx, rx, 2);
+}
+
+static int icm_read_regs(struct vita_motion *vm, u8 reg, u8 *buf, int len)
+{
+	u8 tx[128] = { reg | 0x80 }, rx[128];
+	int ret;
+
+	if (len + 1 > sizeof(tx))
+		return -EINVAL;
+	ret = icm_spi_xfer(vm, tx, rx, len + 1);
+	if (!ret)
+		memcpy(buf, rx + 1, len);
+	return ret;
+}
+
+static int ak_i2c_read(struct vita_motion *vm, u8 reg, u8 *buf, int len)
+{
+	struct i2c_msg msgs[2] = {
+		{ .addr = AK09911_ADDR, .flags = 0, .len = 1, .buf = &reg },
+		{ .addr = AK09911_ADDR, .flags = I2C_M_RD, .len = len, .buf = buf },
+	};
+
+	if (!vm->ak_adap)
+		return -ENODEV;
+	return i2c_transfer(vm->ak_adap, msgs, 2) == 2 ? 0 : -EIO;
+}
+
+static int ak_i2c_write(struct vita_motion *vm, u8 reg, u8 val)
+{
+	u8 data[2] = { reg, val };
+	struct i2c_msg msg = { .addr = AK09911_ADDR, .flags = 0, .len = 2, .buf = data };
+
+	if (!vm->ak_adap)
+		return -ENODEV;
+	return i2c_transfer(vm->ak_adap, &msg, 1) == 1 ? 0 : -EIO;
+}
+
+static void icm_build_synth_calib(struct vita_motion *vm)
+{
+	/*
+	 * Synthesize standard Sony 20-byte calibration records for ±4g / ±2000 dps
+	 * offset-binary counts (neutral = 32768) and AK09911 mag scale so userspace
+	 * sensors.vita uses the exact same math on PCH-2000 as on Barkley.
+	 */
+	static const u32 ref_1g = 0x3f800000u;	/* +1.0f */
+	static const u32 ref_n1g = 0xbf800000u;	/* -1.0f */
+	static const u32 ref_540 = 0x44070000u;	/* +540.0f dps */
+	static const u32 ref_n540 = 0xc4070000u;	/* -540.0f dps */
+	u8 *b = vm->calib[0];
+	u8 *p = b + CALIB_HEADER;
+	int a;
+
+	memset(b, 0, BLOCK_MAX);
+	put_unaligned_le16(13, b + 10);
+	/* Accel ±1g = ±8192 counts around 32768 */
+	for (a = 0; a < 3; a++) {
+		u32 c[3] = { 32768, 32768, 32768 };
+
+		c[a] = 32768 + 8192;
+		p[1] = 0; p[2] = a; p[3] = 1;
+		put_unaligned_le32(ref_1g, p + 4);
+		put_unaligned_le32(c[0], p + 8);
+		put_unaligned_le32(c[1], p + 12);
+		put_unaligned_le32(c[2], p + 16);
+		p += CALIB_RECORD;
+
+		c[a] = 32768 - 8192;
+		p[1] = 0; p[2] = a; p[3] = 1;
+		put_unaligned_le32(ref_n1g, p + 4);
+		put_unaligned_le32(c[0], p + 8);
+		put_unaligned_le32(c[1], p + 12);
+		put_unaligned_le32(c[2], p + 16);
+		p += CALIB_RECORD;
+	}
+	/* Gyro ±540 dps = ±(540 / 2000 * 32768) = ±8847 counts around 32768 */
+	for (a = 0; a < 3; a++) {
+		u32 c[3] = { 32768, 32768, 32768 };
+
+		c[a] = 32768 + 8847;
+		p[1] = 1; p[2] = a; p[3] = 1;
+		put_unaligned_le32(ref_540, p + 4);
+		put_unaligned_le32(c[0], p + 8);
+		put_unaligned_le32(c[1], p + 12);
+		put_unaligned_le32(c[2], p + 16);
+		p += CALIB_RECORD;
+
+		c[a] = 32768 - 8847;
+		p[1] = 1; p[2] = a; p[3] = 1;
+		put_unaligned_le32(ref_n540, p + 4);
+		put_unaligned_le32(c[0], p + 8);
+		put_unaligned_le32(c[1], p + 12);
+		put_unaligned_le32(c[2], p + 16);
+		p += CALIB_RECORD;
+	}
+	/* Gyro rest neutral */
+	p[1] = 1; p[2] = 4; p[3] = 1;
+	put_unaligned_le32(32768, p + 8);
+	put_unaligned_le32(32768, p + 12);
+	put_unaligned_le32(32768, p + 16);
+	vm->calib_len[0] = CALIB_HEADER + 13 * CALIB_RECORD;
+
+	/* Block 1: AK09911 mag offset=0, scale = 1.5 (raw<<2 -> 0.15 uT/LSB * 10 / 4 = 0.375) */
+	b = vm->calib[1];
+	p = b + CALIB_HEADER;
+	memset(b, 0, BLOCK_MAX);
+	put_unaligned_le16(2, b + 10);
+	p[1] = 2; p[2] = 4; p[3] = 0; /* offset = 0.0f */
+	p += CALIB_RECORD;
+	p[1] = 2; p[2] = 6; p[3] = 0; /* scale = 0.375f -> (0.375 * (raw<<2))/10 = 0.15 uT */
+	put_unaligned_le32(0x3ec00000u, p + 8);
+	put_unaligned_le32(0x3ec00000u, p + 12);
+	put_unaligned_le32(0x3ec00000u, p + 16);
+	vm->calib_len[1] = CALIB_HEADER + 2 * CALIB_RECORD;
+}
+
+static int icm_probe_hw(struct vita_motion *vm)
+{
+	u8 who = 0, wia[2] = {};
+	int ret, tries;
+
+	ret = reset_control_deassert(vm->rst);
+	if (ret)
+		return ret;
+	vm_rmw(vm->gate + PERV_GATE_SPI1, 0, 1);
+	writel(0x30001, vm->spi + SPI_CTL);
+	writel(3, vm->spi + SPI_CLKDIV);
+	writel(0x20007, vm->spi + SPI_UNK14);
+	writel(0, vm->spi + SPI_UNK20);
+	writel(0xf01, vm->spi + SPI_UNK24);
+	vm_rmw(vm->gate + PERV_GATE_SPI1, 1, 0);
+
+	msleep(20);
+	for (tries = 0; tries < 3; tries++) {
+		icm_write_reg(vm, ICM_PWR_MGMT_1, 0x01);
+		msleep(5);
+		ret = icm_read_regs(vm, ICM_WHO_AM_I, &who, 1);
+		if (!ret && who == ICM_WHO_AM_I_VAL)
+			break;
+		icm_write_reg(vm, ICM_PWR_MGMT_1, 0x80);
+		msleep(100);
+	}
+	if (who != ICM_WHO_AM_I_VAL)
+		return dev_err_probe(vm->dev, -ENODEV, "PCH-2000 IMU WHO_AM_I=%#x\n", who);
+
+	icm_write_reg(vm, ICM_SMPLRT_DIV, 0x01);	/* 500 Hz */
+	icm_write_reg(vm, ICM_CONFIG, 0x01);		/* DLPF */
+	icm_write_reg(vm, ICM_GYRO_CONFIG, 0x18);	/* +-2000 dps */
+	icm_write_reg(vm, ICM_ACCEL_CONFIG, 0x08);	/* +-4 g */
+	icm_write_reg(vm, ICM_USER_CTRL, 0x50);		/* FIFO_EN | I2C_IF_DIS */
+	icm_write_reg(vm, ICM_PWR_MGMT_1, 0x41);	/* sleep until active */
+
+	vm->id = 0x2060;
+	vm->info[3] = 7;
+
+	/* Optional I2C1 AK09911 compass (GPIO0 pin 28 reset pulse if available) */
+	vm->ak_adap = i2c_get_adapter(1);
+	if (vm->ak_adap) {
+		if (vm->status) {
+			gpiod_direction_output(vm->status, 0);
+			udelay(10);
+			gpiod_set_value(vm->status, 1);
+			udelay(150);
+		}
+		if (!ak_i2c_read(vm, AK09911_WIA1, wia, 2) &&
+		    wia[0] == 0x48 && wia[1] == 0x05) {
+			ak_i2c_write(vm, AK09911_CNTL2, 0x1f);
+			udelay(150);
+			ak_i2c_read(vm, AK09911_ASAX, vm->ak_asa, 3);
+			ak_i2c_write(vm, AK09911_CNTL2, 0x00);
+			udelay(150);
+			vm->ak_present = true;
+		}
+	}
+
+	icm_build_synth_calib(vm);
+	dev_info(vm->dev, "PCH-2000 ICM-20608 ready (AK09911=%d)\n", vm->ak_present);
+	return 0;
+}
+
+static int icm_start(struct vita_motion *vm)
+{
+	mutex_lock(&vm->lock);
+	icm_write_reg(vm, ICM_PWR_MGMT_1, 0x01);
+	msleep(20);
+	icm_write_reg(vm, ICM_FIFO_EN, 0x00);
+	icm_write_reg(vm, ICM_USER_CTRL, 0x10);
+	icm_write_reg(vm, ICM_USER_CTRL, 0x14);
+	icm_write_reg(vm, ICM_USER_CTRL, 0x50);
+	icm_write_reg(vm, ICM_FIFO_EN, 0x78);
+	vm->icm_acc_cnt = 0;
+	memset(vm->icm_acc_sum, 0, sizeof(vm->icm_acc_sum));
+	mutex_unlock(&vm->lock);
+	return 0;
+}
+
+static void icm_stop(struct vita_motion *vm)
+{
+	mutex_lock(&vm->lock);
+	icm_write_reg(vm, ICM_FIFO_EN, 0x00);
+	icm_write_reg(vm, ICM_PWR_MGMT_1, 0x41);
+	mutex_unlock(&vm->lock);
+}
+
+static void icm_poll_once(struct vita_motion *vm)
+{
+	u8 cnt_b[2], raw[120], ak_st = 0, ak_buf[8];
+	u16 cnt, samples, i;
+	s64 now = ktime_get_boottime_ns();
+	int k;
+
+	if (icm_read_regs(vm, ICM_FIFO_COUNTH, cnt_b, 2))
+		return;
+	cnt = get_unaligned_be16(cnt_b) & 0x1fff;
+	samples = cnt / 12;
+	if (samples > 10) {
+		icm_write_reg(vm, ICM_FIFO_EN, 0x00);
+		icm_write_reg(vm, ICM_USER_CTRL, 0x10);
+		icm_write_reg(vm, ICM_USER_CTRL, 0x14);
+		icm_write_reg(vm, ICM_USER_CTRL, 0x50);
+		icm_write_reg(vm, ICM_FIFO_EN, 0x78);
+		return;
+	}
+	if (samples && !icm_read_regs(vm, ICM_FIFO_R_W, raw, samples * 12)) {
+		for (i = 0; i < samples; i++) {
+			const u8 *e = raw + i * 12;
+			u16 acc[3], gyr[3];
+			s64 ts = now - (s64)(samples - 1 - i) * GYRO_US * NSEC_PER_USEC;
+
+			for (k = 0; k < 3; k++) {
+				acc[k] = get_unaligned_be16(e + k * 2) ^ 0x8000u;
+				gyr[k] = get_unaligned_be16(e + 6 + k * 2) ^ 0x8000u;
+				vm->icm_acc_sum[k] += acc[k];
+			}
+			memcpy(vm->last[VM_GYRO], gyr, sizeof(gyr));
+			vm->have_last[VM_GYRO] = true;
+			{
+				struct iio_dev *indio = vm->iio[VM_GYRO];
+				struct vm_sensor *s = iio_priv(indio);
+				s64 off = iio_get_time_ns(indio) - ktime_get_boottime_ns();
+				s64 period = READ_ONCE(s->period_us) * NSEC_PER_USEC;
+
+				if (ts + s->native_us * (NSEC_PER_USEC / 2) >= s->next_ns) {
+					s->next_ns = ts + period;
+					memcpy(s->scan.chan, gyr, sizeof(gyr));
+					iio_push_to_buffers_with_ts(indio, &s->scan,
+								    sizeof(s->scan), ts + off);
+				}
+			}
+			if (++vm->icm_acc_cnt >= 5) {
+				u16 avg[3] = {
+					vm->icm_acc_sum[0] / 5,
+					vm->icm_acc_sum[1] / 5,
+					vm->icm_acc_sum[2] / 5,
+				};
+				struct iio_dev *indio = vm->iio[VM_ACCEL];
+				struct vm_sensor *s = iio_priv(indio);
+				s64 off = iio_get_time_ns(indio) - ktime_get_boottime_ns();
+				s64 period = READ_ONCE(s->period_us) * NSEC_PER_USEC;
+
+				vm->icm_acc_cnt = 0;
+				memset(vm->icm_acc_sum, 0, sizeof(vm->icm_acc_sum));
+				memcpy(vm->last[VM_ACCEL], avg, sizeof(avg));
+				vm->have_last[VM_ACCEL] = true;
+				if (ts + s->native_us * (NSEC_PER_USEC / 2) >= s->next_ns) {
+					s->next_ns = ts + period;
+					memcpy(s->scan.chan, avg, sizeof(avg));
+					iio_push_to_buffers_with_ts(indio, &s->scan,
+								    sizeof(s->scan), ts + off);
+				}
+			}
+		}
+	}
+
+	if (vm->ak_present && vm->mag_enabled && vm->iio[VM_MAG]) {
+		if (!ak_i2c_read(vm, AK09911_ST1, &ak_st, 1) && (ak_st & 1) &&
+		    !ak_i2c_read(vm, AK09911_HXL, ak_buf, 8)) {
+			struct iio_dev *indio = vm->iio[VM_MAG];
+			struct vm_sensor *s = iio_priv(indio);
+			s64 off = iio_get_time_ns(indio) - ktime_get_boottime_ns();
+			u16 mag[3];
+
+			for (k = 0; k < 3; k++) {
+				s16 v = (s16)get_unaligned_le16(ak_buf + k * 2);
+
+				v = (s16)(((int)v * (vm->ak_asa[k] + 128)) >> 7);
+				mag[k] = (u16)(v << 2);
+			}
+			memcpy(vm->last[VM_MAG], mag, sizeof(mag));
+			vm->have_last[VM_MAG] = true;
+			memcpy(s->scan.chan, mag, sizeof(mag));
+			iio_push_to_buffers_with_ts(indio, &s->scan, sizeof(s->scan), now + off);
+		}
+		ak_i2c_write(vm, AK09911_CNTL2, 0x01);
+	}
 }
 
 /*
@@ -438,7 +814,7 @@ static void vm_samples(struct vita_motion *vm, const u8 *d, int len, s64 asked)
 	for (slot = 0; slot < 6; slot++, seq++) {
 		flags = (slots >> (slot * 4)) & 0xf;
 		need = (flags & SLOT_FIELD4 ? 4 : 0) + (flags & SLOT_GYRO ? (format ? 6 : 12) : 0) +
-		       (flags & SLOT_ACCEL ? 6 : 0) + (flags & SLOT_FIELD3 ? 6 : 0);
+		       (flags & SLOT_ACCEL ? 6 : 0) + (flags & SLOT_MAG ? 6 : 0);
 		if (!need || pos + need > len)
 			break;
 		/* not a slot already pushed (sent again) */
@@ -457,7 +833,11 @@ static void vm_samples(struct vita_motion *vm, const u8 *d, int len, s64 asked)
 				s[n].v[VM_ACCEL][i] = get_unaligned_le16(d + pos + 2 * i);
 			pos += 6;
 		}
-		pos += flags & SLOT_FIELD3 ? 6 : 0;
+		if (flags & SLOT_MAG) {
+			for (i = 0; i < 3; i++)
+				s[n].v[VM_MAG][i] = get_unaligned_le16(d + pos + 2 * i);
+			pos += 6;
+		}
 		s[n++].flags = flags;
 		newest = seq;
 	}
@@ -467,8 +847,13 @@ static void vm_samples(struct vita_motion *vm, const u8 *d, int len, s64 asked)
 	vm_stamp(vm, newest, period_ms * NSEC_PER_MSEC, asked, ts, n);
 	for (k = 0; k < VM_SENSORS; k++) {
 		struct iio_dev *indio = vm->iio[k];
-		struct vm_sensor *sensor = iio_priv(indio);
-		unsigned int bit = k == VM_GYRO ? SLOT_GYRO : SLOT_ACCEL;
+		struct vm_sensor *sensor;
+		unsigned int bit = k == VM_GYRO ? SLOT_GYRO :
+				   (k == VM_ACCEL ? SLOT_ACCEL : SLOT_MAG);
+
+		if (!indio)
+			continue;
+		sensor = iio_priv(indio);
 
 		/* the estimate runs on CLOCK_BOOTTIME; each device stamps in its own clock */
 		off = iio_get_time_ns(indio) - ktime_get_boottime_ns();
@@ -498,8 +883,11 @@ static unsigned int vm_poll_us(struct vita_motion *vm)
 	int k;
 
 	for (k = 0; k < VM_SENSORS; k++) {
-		struct vm_sensor *sensor = iio_priv(vm->iio[k]);
+		struct vm_sensor *sensor;
 
+		if (!vm->iio[k])
+			continue;
+		sensor = iio_priv(vm->iio[k]);
 		if (iio_buffer_enabled(vm->iio[k]))
 			us = min(us, READ_ONCE(sensor->period_us));
 	}
@@ -520,15 +908,20 @@ static int vm_poll(void *arg)
 	set_freezable();
 	while (!kthread_freezable_should_stop(NULL)) {
 		mutex_lock(&vm->lock);
-		/* the answer comes with this transfer; the request went with the last */
-		asked = vm->xfer_end;
-		ret = vm_send(vm, req, sizeof(req));
-		if (!ret)
-			ret = vm_find(vm, CMD_SAMPLES, &d);
-		if (ret >= 8)
-			vm_samples(vm, d, ret, asked);
-		else if (!ret)
-			vm->empty++;
+		if (vm->is_icm) {
+			icm_poll_once(vm);
+			ret = 0;
+		} else {
+			/* the answer comes with this transfer; the request went with the last */
+			asked = vm->xfer_end;
+			ret = vm_send(vm, req, sizeof(req));
+			if (!ret)
+				ret = vm_find(vm, CMD_SAMPLES, &d);
+			if (ret >= 8)
+				vm_samples(vm, d, ret, asked);
+			else if (!ret)
+				vm->empty++;
+		}
 		mutex_unlock(&vm->lock);
 		if (ret < 0 && !errors++)
 			dev_err(vm->dev, "sampling: %d (only the first error is logged)\n", ret);
@@ -553,12 +946,17 @@ static int vm_buffer_postenable(struct iio_dev *indio)
 	mutex_lock(&vm->lock);
 	sensor->next_ns = 0;
 	mutex_unlock(&vm->lock);
-	if (vm->users++)
+	if (sensor->kind == VM_MAG)
+		vm->mag_enabled = true;
+	if (vm->users++) {
+		if (!vm->is_icm && sensor->kind == VM_MAG)
+			vm_set_barkley_state(vm, 0);
 		goto out;
-	ret = vm_run(vm);
+	}
+	ret = vm->is_icm ? icm_start(vm) : vm_run(vm);
 	if (ret)
 		goto fail;
-	vm->have_last[VM_ACCEL] = vm->have_last[VM_GYRO] = false;
+	vm->have_last[VM_ACCEL] = vm->have_last[VM_GYRO] = vm->have_last[VM_MAG] = false;
 	vm->ts_started = false;
 	vm->poller = kthread_create(vm_poll, vm, "vita-motion");
 	if (IS_ERR(vm->poller)) {
@@ -571,6 +969,8 @@ static int vm_buffer_postenable(struct iio_dev *indio)
 	wake_up_process(vm->poller);
 	goto out;
 fail:
+	if (sensor->kind == VM_MAG)
+		vm->mag_enabled = false;
 	vm->users--;
 out:
 	mutex_unlock(&vm->run_lock);
@@ -583,9 +983,18 @@ static int vm_buffer_predisable(struct iio_dev *indio)
 	struct vita_motion *vm = sensor->vm;
 
 	mutex_lock(&vm->run_lock);
+	if (sensor->kind == VM_MAG) {
+		vm->mag_enabled = false;
+		if (vm->users > 1 && !vm->is_icm)
+			vm_set_barkley_state(vm, 1);
+	}
 	if (!--vm->users) {
 		kthread_stop(vm->poller);
 		vm->poller = NULL;
+		if (vm->is_icm)
+			icm_stop(vm);
+		else
+			vm_set_barkley_state(vm, 3);
 	}
 	mutex_unlock(&vm->run_lock);
 	return 0;
@@ -668,6 +1077,40 @@ static const struct iio_chan_spec vm_gyro_channels[] = {
 	IIO_CHAN_SOFT_TIMESTAMP(3),
 };
 
+static const struct iio_chan_spec vm_mag_channels[] = {
+	{
+		.type = IIO_MAGN,
+		.modified = 1,
+		.channel2 = IIO_MOD_X,
+		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
+		.info_mask_shared_by_all = BIT(IIO_CHAN_INFO_SAMP_FREQ),
+		.scan_index = 0,
+		.scan_type = { .sign = 's', .realbits = 16, .storagebits = 16,
+			       .endianness = IIO_CPU },
+	},
+	{
+		.type = IIO_MAGN,
+		.modified = 1,
+		.channel2 = IIO_MOD_Y,
+		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
+		.info_mask_shared_by_all = BIT(IIO_CHAN_INFO_SAMP_FREQ),
+		.scan_index = 1,
+		.scan_type = { .sign = 's', .realbits = 16, .storagebits = 16,
+			       .endianness = IIO_CPU },
+	},
+	{
+		.type = IIO_MAGN,
+		.modified = 1,
+		.channel2 = IIO_MOD_Z,
+		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
+		.info_mask_shared_by_all = BIT(IIO_CHAN_INFO_SAMP_FREQ),
+		.scan_index = 2,
+		.scan_type = { .sign = 's', .realbits = 16, .storagebits = 16,
+			       .endianness = IIO_CPU },
+	},
+	IIO_CHAN_SOFT_TIMESTAMP(3),
+};
+
 static ssize_t calibration_read(struct file *f, struct kobject *kobj,
 				const struct bin_attribute *attr, char *buf, loff_t off,
 				size_t count)
@@ -677,6 +1120,16 @@ static ssize_t calibration_read(struct file *f, struct kobject *kobj,
 	return memory_read_from_buffer(buf, count, &off, vm->calib[0], vm->calib_len[0]);
 }
 static const BIN_ATTR_RO(calibration, BLOCK_MAX);
+
+static ssize_t calibration_mag_read(struct file *f, struct kobject *kobj,
+				    const struct bin_attribute *attr, char *buf, loff_t off,
+				    size_t count)
+{
+	struct vita_motion *vm = dev_get_drvdata(kobj_to_dev(kobj));
+
+	return memory_read_from_buffer(buf, count, &off, vm->calib[1], vm->calib_len[1]);
+}
+static const BIN_ATTR_RO(calibration_mag, BLOCK_MAX);
 
 static ssize_t hardware_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -728,6 +1181,7 @@ static struct attribute *vm_attrs[] = {
 
 static const struct bin_attribute *const vm_bin_attrs[] = {
 	&bin_attr_calibration,
+	&bin_attr_calibration_mag,
 	NULL
 };
 
@@ -764,7 +1218,8 @@ static int vm_add_sensor(struct vita_motion *vm, unsigned int kind, const char *
 	sensor = iio_priv(indio);
 	sensor->vm = vm;
 	sensor->kind = kind;
-	sensor->native_us = kind == VM_GYRO ? GYRO_US : ACCEL_US;
+	sensor->native_us = kind == VM_GYRO ? GYRO_US :
+			    (kind == VM_ACCEL ? ACCEL_US : MAG_US);
 	sensor->period_us = sensor->native_us;
 	vm->iio[kind] = indio;
 	indio->name = name;
@@ -830,15 +1285,22 @@ static int vm_probe(struct platform_device *pdev)
 	if (IS_ERR(vm->status))
 		return PTR_ERR(vm->status);
 
-	ret = vm_power_on(vm);
-	if (ret)
-		return dev_err_probe(dev, ret, "power on\n");
-	ret = devm_add_action_or_reset(dev, vm_power_off_action, vm);
-	if (ret)
-		return ret;
-	ret = vm_start(vm);
-	if (ret)
-		return ret;
+	if ((vm->syscon->hardware_info & 0xff0000u) == 0x820000u) {
+		vm->is_icm = true;
+		ret = icm_probe_hw(vm);
+		if (ret)
+			return ret;
+	} else {
+		ret = vm_power_on(vm);
+		if (ret)
+			return dev_err_probe(dev, ret, "power on\n");
+		ret = devm_add_action_or_reset(dev, vm_power_off_action, vm);
+		if (ret)
+			return ret;
+		ret = vm_start(vm);
+		if (ret)
+			return ret;
+	}
 
 	ret = devm_device_add_group(dev, &vm_group);
 	if (ret)
@@ -847,8 +1309,17 @@ static int vm_probe(struct platform_device *pdev)
 			    ARRAY_SIZE(vm_accel_channels));
 	if (ret)
 		return ret;
-	return vm_add_sensor(vm, VM_GYRO, "vita-motion-gyro", vm_gyro_channels,
-			     ARRAY_SIZE(vm_gyro_channels));
+	ret = vm_add_sensor(vm, VM_GYRO, "vita-motion-gyro", vm_gyro_channels,
+			    ARRAY_SIZE(vm_gyro_channels));
+	if (ret)
+		return ret;
+	if (!vm->is_icm || vm->ak_present) {
+		ret = vm_add_sensor(vm, VM_MAG, "vita-motion-mag", vm_mag_channels,
+				    ARRAY_SIZE(vm_mag_channels));
+		if (ret)
+			return ret;
+	}
+	return 0;
 }
 
 /*
@@ -857,7 +1328,16 @@ static int vm_probe(struct platform_device *pdev)
  */
 static int vm_suspend(struct device *dev)
 {
-	vm_power_off(dev_get_drvdata(dev));
+	struct vita_motion *vm = dev_get_drvdata(dev);
+
+	if (vm->is_icm) {
+		icm_stop(vm);
+		if (vm->status)
+			gpiod_set_value(vm->status, 0);
+		reset_control_assert(vm->rst);
+	} else {
+		vm_power_off(vm);
+	}
 	return 0;
 }
 
@@ -866,6 +1346,16 @@ static int vm_resume(struct device *dev)
 	struct vita_motion *vm = dev_get_drvdata(dev);
 	int ret;
 
+	if (vm->is_icm) {
+		ret = icm_probe_hw(vm);
+		if (ret)
+			return ret;
+		mutex_lock(&vm->run_lock);
+		if (vm->users)
+			ret = icm_start(vm);
+		mutex_unlock(&vm->run_lock);
+		return ret;
+	}
 	ret = vm_power_on(vm);
 	if (ret)
 		return ret;

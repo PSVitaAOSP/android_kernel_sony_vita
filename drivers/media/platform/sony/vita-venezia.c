@@ -13,6 +13,7 @@
  * read from its physical address, the PCM written to SPRAM. A decoder's memory comes from the
  * image's own 2 MiB heap (command 0x1f2). /dev/vita-venezia: a decoder per open file.
  */
+#include <linux/cma.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
@@ -290,6 +291,9 @@ struct vita_venezia {
 	struct device *dev;
 	void __iomem *mbox, *gate, *baseclk, *p2, *spram;
 	void *image;
+	struct cma *cma;
+	struct page *image_pages;
+	unsigned int open_fds;
 	struct reset_control *reset;
 	int irqs[VNZ_SLOTS];
 	struct mutex lock;		/* the engine, SPRAM and every request */
@@ -414,6 +418,39 @@ static void vnz_block_read(struct vita_venezia *vnz, u32 *blk)
 	memcpy_fromio(blk, vnz->spram + SPRAM_BLOCK, BLK_WORDS * 4);
 }
 
+static int vnz_alloc_image(struct vita_venezia *vnz)
+{
+	phys_addr_t pa;
+
+	if (vnz->image)
+		return 0;
+	if (!vnz->cma)
+		return -ENODEV;
+	vnz->image_pages = cma_alloc(vnz->cma, VNZ_IMAGE_SIZE >> PAGE_SHIFT, 0, false);
+	if (!vnz->image_pages) {
+		dev_err(vnz->dev, "failed to allocate 4 MiB CMA for Venezia image\n");
+		return -ENOMEM;
+	}
+	pa = page_to_phys(vnz->image_pages);
+	if (pa != VNZ_IMAGE_PA) {
+		dev_err(vnz->dev, "Venezia CMA at %pa, expected %#x\n", &pa, VNZ_IMAGE_PA);
+		cma_release(vnz->cma, vnz->image_pages, VNZ_IMAGE_SIZE >> PAGE_SHIFT);
+		vnz->image_pages = NULL;
+		return -EINVAL;
+	}
+	vnz->image = page_address(vnz->image_pages);
+	return 0;
+}
+
+static void vnz_free_image(struct vita_venezia *vnz)
+{
+	if (vnz->cma && vnz->image_pages) {
+		cma_release(vnz->cma, vnz->image_pages, VNZ_IMAGE_SIZE >> PAGE_SHIFT);
+		vnz->image_pages = NULL;
+		vnz->image = NULL;
+	}
+}
+
 static int vnz_load(struct vita_venezia *vnz)
 {
 	const struct firmware *fw;
@@ -422,6 +459,9 @@ static int vnz_load(struct vita_venezia *vnz)
 	u32 *heaps;
 	int ret;
 
+	ret = vnz_alloc_image(vnz);
+	if (ret)
+		return ret;
 	ret = request_firmware(&fw, VNZ_FIRMWARE, vnz->dev);
 	if (ret) {
 		dev_err(vnz->dev, "no %s (vnzimg.skprx's segment, firmware/extract-vnzimg.py): %d\n",
@@ -470,6 +510,8 @@ static int vnz_load(struct vita_venezia *vnz)
 }
 
 /* SceCodecEngineWrapper's start (0x81000980) and first requests (0x81003590) */
+static void vnz_stop(struct vita_venezia *vnz);
+
 static int vnz_start(struct vita_venezia *vnz)
 {
 	static const u32 uncached[4] = { 0x1e000000, 0x20000000, 0x22000000, 0x40000000 };
@@ -517,6 +559,8 @@ static int vnz_start(struct vita_venezia *vnz)
 	if (ret) {
 		dev_err(vnz->dev, "the firmware did not come up: boot word %#x\n", boot);
 		reset_control_assert(vnz->reset);
+		writel(readl(vnz->gate + GATE_VENEZIA) & ~1u, vnz->gate + GATE_VENEZIA);
+		vnz_free_image(vnz);
 		return ret;
 	}
 	for (i = 0; i < VNZ_SLOTS; i++)
@@ -535,6 +579,7 @@ static int vnz_start(struct vita_venezia *vnz)
 		ret = vnz_call(vnz, CMD_CORES, 6, 0, 0, 0, &result);
 	if (ret) {
 		dev_err(vnz->dev, "start-up requests: %d (result %#x)\n", ret, result);
+		vnz_stop(vnz);
 		return ret;
 	}
 	vnz->perf = readl(vnz->spram + SPRAM_BLOCK);
@@ -550,8 +595,10 @@ static void vnz_stop(struct vita_venezia *vnz)
 	u32 boot;
 
 	lockdep_assert_held(&vnz->lock);
-	if (!vnz->on)
+	if (!vnz->on) {
+		vnz_free_image(vnz);
 		return;
+	}
 	if (!vnz->dead) {
 		vnz->slot = (vnz->slot + 1) % VNZ_SLOTS;
 		b = vnz->spram + SPRAM_SLOT(vnz->slot);
@@ -569,6 +616,7 @@ static void vnz_stop(struct vita_venezia *vnz)
 	reset_control_assert(vnz->reset);
 	writel(readl(vnz->gate + GATE_VENEZIA) & ~1u, vnz->gate + GATE_VENEZIA);
 	vnz->on = false;
+	vnz_free_image(vnz);
 }
 
 static void vnz_dec_block(struct vnz_dec *dec, u32 *blk)
@@ -1577,6 +1625,9 @@ static int vnz_fopen(struct inode *inode, struct file *file)
 	if (!dec)
 		return -ENOMEM;
 	dec->vnz = vnz;
+	mutex_lock(&vnz->lock);
+	vnz->open_fds++;
+	mutex_unlock(&vnz->lock);
 	file->private_data = dec;
 	return 0;
 }
@@ -1584,11 +1635,14 @@ static int vnz_fopen(struct inode *inode, struct file *file)
 static int vnz_release(struct inode *inode, struct file *file)
 {
 	struct vnz_dec *dec = file->private_data;
+	struct vita_venezia *vnz = dec->vnz;
 
-	mutex_lock(&dec->vnz->lock);
+	mutex_lock(&vnz->lock);
 	vnz_avcenc_destroy(dec);
 	vnz_dec_delete(dec);
-	mutex_unlock(&dec->vnz->lock);
+	if (vnz->open_fds && --vnz->open_fds == 0)
+		vnz_stop(vnz);
+	mutex_unlock(&vnz->lock);
 	kfree(dec);
 	return 0;
 }
@@ -1648,9 +1702,14 @@ static int vita_venezia_probe(struct platform_device *pdev)
 	of_node_put(np);
 	if (!rmem || rmem->base != VNZ_IMAGE_PA || rmem->size != VNZ_IMAGE_SIZE)
 		return dev_err_probe(dev, -EINVAL, "memory-region: 4 MiB at %#x\n", VNZ_IMAGE_PA);
-	vnz->image = devm_memremap(dev, rmem->base, VNZ_IMAGE_SIZE, MEMREMAP_WB);
-	if (IS_ERR(vnz->image))
-		return PTR_ERR(vnz->image);
+	if (rmem->priv) {
+		vnz->cma = rmem->priv;
+		dev_info(dev, "Venezia image uses reusable 4 MiB CMA at %#x\n", VNZ_IMAGE_PA);
+	} else {
+		vnz->image = devm_memremap(dev, rmem->base, VNZ_IMAGE_SIZE, MEMREMAP_WB);
+		if (IS_ERR(vnz->image))
+			return PTR_ERR(vnz->image);
+	}
 
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret)

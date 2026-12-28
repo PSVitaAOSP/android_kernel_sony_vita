@@ -175,6 +175,8 @@ void psp2sgx_coredump(struct psp2sgx_device *sgx, const char *why,
 		}
 		/* the parameter buffer's, every address space's */
 		for (n = 0; n < sgx->pb.npde; n++) {
+			if (!sgx->pb.pt[n])
+				continue;
 			p = section(&d, "pt", SGX_MMU_PAGE_SIZE,
 				    PSP2SGX_SCENE_BASE + (n << SGX_MMU_PDE_SHIFT));
 			if (p)

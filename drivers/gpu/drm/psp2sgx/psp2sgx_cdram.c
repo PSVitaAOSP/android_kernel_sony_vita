@@ -471,15 +471,26 @@ struct drm_gem_object *psp2sgx_cdram_create(struct psp2sgx_device *sgx,
 	mutex_lock(&c->lock);
 	if (strict) {
 		/* Keep 1-2 MiB scanout/video buffers at the low end first so
-		 * they don't fragment the top contiguous zone used by vita-vip. */
-		err = drm_mm_insert_node_generic(&c->mm, &cbo->node, size, PAGE_SIZE, 0,
-						 size >= SZ_4M ? DRM_MM_INSERT_HIGH :
-								 DRM_MM_INSERT_LOW);
+		 * they don't fragment the top contiguous zone used by vita-vip.
+		 * Try 4 MiB alignment first for >= 4 MiB BOs (4 MiB GPU PDEs). */
+		err = -ENOSPC;
+		if (size >= SZ_4M)
+			err = drm_mm_insert_node_generic(&c->mm, &cbo->node, size, SZ_4M, 0,
+							 DRM_MM_INSERT_HIGH);
+		if (err)
+			err = drm_mm_insert_node_generic(&c->mm, &cbo->node, size, PAGE_SIZE, 0,
+							 size >= SZ_4M ? DRM_MM_INSERT_HIGH :
+									 DRM_MM_INSERT_LOW);
 	} else {
-		err = drm_mm_insert_node_in_range(&c->mm, &cbo->node, size, PAGE_SIZE, 0,
-						  c->base, gl_end,
-						  size >= SZ_1M ? DRM_MM_INSERT_HIGH :
-								  DRM_MM_INSERT_LOW);
+		err = -ENOSPC;
+		if (size >= SZ_4M)
+			err = drm_mm_insert_node_in_range(&c->mm, &cbo->node, size, SZ_4M, 0,
+							  c->base, gl_end, DRM_MM_INSERT_HIGH);
+		if (err)
+			err = drm_mm_insert_node_in_range(&c->mm, &cbo->node, size, PAGE_SIZE, 0,
+							  c->base, gl_end,
+							  size >= SZ_1M ? DRM_MM_INSERT_HIGH :
+									  DRM_MM_INSERT_LOW);
 	}
 	if (!err) {
 		c->used += size;

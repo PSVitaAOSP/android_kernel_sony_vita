@@ -79,6 +79,9 @@ struct psp2sgx_pb {
 	struct drm_mm_node node;
 	u32 *pt[PSP2SGX_PB_PDES];
 	dma_addr_t pt_dma[PSP2SGX_PB_PDES];
+	u32 *pt4m;
+	dma_addr_t pt4m_dma;
+	u32 pd[PSP2SGX_PB_PDES];
 	u32 npde;
 	u32 pages, first;		/* first page number from PSP2SGX_SCENE_BASE */
 	u32 table_va, slot_va;		/* the DPM's page table, the state slot */
@@ -238,6 +241,9 @@ struct psp2sgx_vm {
 	dma_addr_t pd_dma;
 	u32 *pt[SGX_MMU_ENTRIES];
 	dma_addr_t pt_dma[SGX_MMU_ENTRIES];
+	u32 *pt4m;			/* 16-byte 1-entry tables for 4 MiB PDEs */
+	dma_addr_t pt4m_dma;
+	DECLARE_BITMAP(pt4m_map, 256);
 	atomic_t tlb_gen;		/* bumped on map/unmap to skip redundant BIF TLB inval */
 	bool lost;			/* a job of it stopped the GPU: the rest are cancelled (hw_lock) */
 };

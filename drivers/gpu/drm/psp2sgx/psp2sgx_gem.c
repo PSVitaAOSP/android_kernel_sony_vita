@@ -85,6 +85,7 @@ int psp2sgx_bo_map_get(struct psp2sgx_bo *bo, struct psp2sgx_vm *vm, u32 *va)
 	struct drm_gem_object *obj = bo->gem;
 	struct psp2sgx_bo_map *m;
 	struct sg_table *sgt = NULL;
+	size_t va_align = SGX_MMU_PAGE_SIZE;
 	int err;
 
 	mutex_lock(&bo->lock);
@@ -105,12 +106,21 @@ int psp2sgx_bo_map_get(struct psp2sgx_bo *bo, struct psp2sgx_vm *vm, u32 *va)
 		err = -ENOMEM;
 		goto err;
 	}
+	if (!sgt && obj->size >= SGX_MMU_PDE_SPAN &&
+	    IS_ALIGNED(to_psp2sgx_cdram_bo(obj)->node.start, SGX_MMU_PDE_SPAN))
+		va_align = SGX_MMU_PDE_SPAN;
 	mutex_lock(&vm->lock);
 	err = drm_mm_insert_node_in_range(&vm->mm, &m->node, obj->size,
-					  SGX_MMU_PAGE_SIZE, 0,
+					  va_align, 0,
 					  heap_range[bo->heap].start,
 					  heap_range[bo->heap].end,
 					  DRM_MM_INSERT_BEST);
+	if (err == -ENOSPC && va_align > SGX_MMU_PAGE_SIZE)
+		err = drm_mm_insert_node_in_range(&vm->mm, &m->node, obj->size,
+						  SGX_MMU_PAGE_SIZE, 0,
+						  heap_range[bo->heap].start,
+						  heap_range[bo->heap].end,
+						  DRM_MM_INSERT_BEST);
 	if (err == -ENOSPC && vm->free_va_count) {
 		psp2sgx_vm_flush_quarantine(vm);
 		err = drm_mm_insert_node_in_range(&vm->mm, &m->node, obj->size,

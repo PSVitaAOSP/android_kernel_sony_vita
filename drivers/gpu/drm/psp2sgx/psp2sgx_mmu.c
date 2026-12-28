@@ -55,8 +55,7 @@ struct psp2sgx_vm *psp2sgx_vm_create(struct psp2sgx_device *sgx)
 	}
 	vm->pd[SGX_MK_VA >> SGX_MMU_PDE_SHIFT] = sgx->mk.pt_dma | SGX_MMU_PDE_VALID;
 	for (n = 0; n < sgx->pb.npde; n++)
-		vm->pd[(PSP2SGX_SCENE_BASE >> SGX_MMU_PDE_SHIFT) + n] =
-			sgx->pb.pt_dma[n] | SGX_MMU_PDE_VALID;
+		vm->pd[(PSP2SGX_SCENE_BASE >> SGX_MMU_PDE_SHIFT) + n] = sgx->pb.pd[n];
 	drm_mm_init(&vm->mm, PSP2SGX_GENERAL_BASE,
 		    PSP2SGX_CODE_END - PSP2SGX_GENERAL_BASE);
 	wmb();
@@ -76,6 +75,8 @@ static void psp2sgx_vm_release(struct kref *ref)
 	for (n = 0; n < SGX_MMU_ENTRIES; n++)
 		if (vm->pt[n])
 			table_free(sgx, vm->pt[n], vm->pt_dma[n]);
+	if (vm->pt4m)
+		table_free(sgx, vm->pt4m, vm->pt4m_dma);
 	table_free(sgx, vm->pd, vm->pd_dma);
 	mutex_destroy(&vm->lock);
 	kfree(vm);
@@ -87,12 +88,49 @@ void psp2sgx_vm_put(struct psp2sgx_vm *vm)
 		kref_put(&vm->ref, psp2sgx_vm_release);
 }
 
+static int vm_alloc_4m_slot(struct psp2sgx_vm *vm)
+{
+	int slot;
+
+	if (!vm->pt4m) {
+		vm->pt4m = table_alloc(vm->sgx, &vm->pt4m_dma);
+		if (!vm->pt4m)
+			return -1;
+	}
+	slot = find_first_zero_bit(vm->pt4m_map, 256);
+	if (slot >= 256)
+		return -1;
+	set_bit(slot, vm->pt4m_map);
+	return slot;
+}
+
+static void vm_free_4m_pde(struct psp2sgx_vm *vm, u32 pde)
+{
+	u32 val = vm->pd[pde];
+
+	if (!(val & SGX_MMU_PDE_PAGE_4M))
+		return;
+	vm->pd[pde] = 0;
+	if (vm->pt4m) {
+		u32 slot = ((val & ~0xfu) - (u32)vm->pt4m_dma) >> 4;
+
+		if (slot < 256) {
+			vm->pt4m[slot * 4] = 0;
+			clear_bit(slot, vm->pt4m_map);
+		}
+	}
+}
+
 static u32 *vm_pte(struct psp2sgx_vm *vm, u32 va, bool alloc, bool *new_pde)
 {
 	u32 pde = va >> SGX_MMU_PDE_SHIFT;
 
 	if (WARN_ON(pde == SGX_MK_VA >> SGX_MMU_PDE_SHIFT || psp2sgx_pb_pde(va)))
 		return NULL;		/* the microkernel's or the parameter buffer's */
+	if (vm->pd[pde] & SGX_MMU_PDE_PAGE_4M) {
+		WARN_ON(alloc);
+		return NULL;
+	}
 	if (!vm->pt[pde]) {
 		if (!alloc)
 			return NULL;
@@ -148,9 +186,31 @@ int psp2sgx_vm_map_contig(struct psp2sgx_vm *vm, u32 va, phys_addr_t pa,
 	if (!IS_ALIGNED(pa | size, SGX_MMU_PAGE_SIZE) ||
 	    pa + size - 1 > U32_MAX)
 		return -EINVAL;
-	for (at = 0; at < size; at += SGX_MMU_PAGE_SIZE) {
-		u32 *pte = vm_pte(vm, va + at, true, &need_inval);
+	for (at = 0; at < size; ) {
+		u32 cur_va = va + at;
+		u32 pde = cur_va >> SGX_MMU_PDE_SHIFT;
+		u32 *pte;
 
+		if (IS_ALIGNED(cur_va, SGX_MMU_PDE_SPAN) &&
+		    IS_ALIGNED(pa + at, SGX_MMU_PDE_SPAN) &&
+		    size - at >= SGX_MMU_PDE_SPAN &&
+		    pde != SGX_MK_VA >> SGX_MMU_PDE_SHIFT &&
+		    !psp2sgx_pb_pde(cur_va) && !vm->pt[pde]) {
+			int slot = vm_alloc_4m_slot(vm);
+
+			if (slot >= 0) {
+				if (vm->pd[pde] & SGX_MMU_PDE_PAGE_4M)
+					vm_free_4m_pde(vm, pde);
+				vm->pt4m[slot * 4] = (u32)(pa + at) | SGX_MMU_PTE_VALID | flags;
+				wmb();
+				vm->pd[pde] = (u32)(vm->pt4m_dma + slot * 16) |
+					      SGX_MMU_PDE_VALID | SGX_MMU_PDE_PAGE_4M;
+				need_inval = true;
+				at += SGX_MMU_PDE_SPAN;
+				continue;
+			}
+		}
+		pte = vm_pte(vm, cur_va, true, &need_inval);
 		if (!pte) {
 			psp2sgx_vm_unmap(vm, va, at);
 			return -ENOMEM;
@@ -158,6 +218,7 @@ int psp2sgx_vm_map_contig(struct psp2sgx_vm *vm, u32 va, phys_addr_t pa,
 		if (*pte & SGX_MMU_PTE_VALID)
 			need_inval = true;
 		*pte = (u32)(pa + at) | SGX_MMU_PTE_VALID | flags;
+		at += SGX_MMU_PAGE_SIZE;
 	}
 	/* the PTEs out of the write buffer before a job walks them */
 	wmb();
@@ -170,11 +231,21 @@ void psp2sgx_vm_unmap_no_inval(struct psp2sgx_vm *vm, u32 va, size_t size)
 {
 	u32 at;
 
-	for (at = va; at < va + size; at += SGX_MMU_PAGE_SIZE) {
-		u32 *pte = vm_pte(vm, at, false, NULL);
+	for (at = va; at < va + size; ) {
+		u32 pde = at >> SGX_MMU_PDE_SHIFT;
+		u32 *pte;
 
+		if (IS_ALIGNED(at, SGX_MMU_PDE_SPAN) &&
+		    va + size - at >= SGX_MMU_PDE_SPAN &&
+		    (vm->pd[pde] & SGX_MMU_PDE_PAGE_4M)) {
+			vm_free_4m_pde(vm, pde);
+			at += SGX_MMU_PDE_SPAN;
+			continue;
+		}
+		pte = vm_pte(vm, at, false, NULL);
 		if (pte)
 			*pte = 0;
+		at += SGX_MMU_PAGE_SIZE;
 	}
 	wmb();
 }
@@ -187,17 +258,28 @@ void psp2sgx_vm_unmap(struct psp2sgx_vm *vm, u32 va, size_t size)
 
 u32 psp2sgx_vm_pte_read(struct psp2sgx_vm *vm, u32 va)
 {
+	u32 pde = va >> SGX_MMU_PDE_SHIFT;
 	u32 *pte;
 
-	if (va >> SGX_MMU_PDE_SHIFT == SGX_MK_VA >> SGX_MMU_PDE_SHIFT)
+	if (pde == SGX_MK_VA >> SGX_MMU_PDE_SHIFT)
 		return READ_ONCE(vm->sgx->mk.pt[(va >> SGX_MMU_PAGE_SHIFT) % SGX_MMU_ENTRIES]);
 	if (psp2sgx_pb_pde(va)) {
 		u32 n = (va - PSP2SGX_SCENE_BASE) >> SGX_MMU_PDE_SHIFT;
 
-		return n < vm->sgx->pb.npde ?
-		       READ_ONCE(vm->sgx->pb.pt[n][(va >> SGX_MMU_PAGE_SHIFT) % SGX_MMU_ENTRIES]) : 0;
+		if (n >= vm->sgx->pb.npde)
+			return 0;
+		if (vm->sgx->pb.pd[n] & SGX_MMU_PDE_PAGE_4M)
+			return READ_ONCE(vm->sgx->pb.pt4m[n * 4]);
+		return READ_ONCE(vm->sgx->pb.pt[n][(va >> SGX_MMU_PAGE_SHIFT) % SGX_MMU_ENTRIES]);
 	}
 	mutex_lock(&vm->lock);
+	if (vm->pd[pde] & SGX_MMU_PDE_PAGE_4M) {
+		u32 slot = ((vm->pd[pde] & ~0xfu) - (u32)vm->pt4m_dma) >> 4;
+		u32 val = (vm->pt4m && slot < 256) ? READ_ONCE(vm->pt4m[slot * 4]) : 0;
+
+		mutex_unlock(&vm->lock);
+		return val;
+	}
 	pte = vm_pte(vm, va, false, NULL);
 	mutex_unlock(&vm->lock);
 	return pte ? READ_ONCE(*pte) : 0;

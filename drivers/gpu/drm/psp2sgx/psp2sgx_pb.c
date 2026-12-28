@@ -47,6 +47,8 @@ static void pb_release(struct drm_device *drm, void *data)
 	for (i = 0; i < pb->npde; i++)
 		if (pb->pt[i])
 			dma_free_wc(sgx->dev, SGX_MMU_PAGE_SIZE, pb->pt[i], pb->pt_dma[i]);
+	if (pb->pt4m)
+		dma_free_wc(sgx->dev, SGX_MMU_PAGE_SIZE, pb->pt4m, pb->pt4m_dma);
 	if (drm_mm_node_allocated(&pb->node))
 		psp2sgx_cdram_unreserve(sgx, &pb->node);
 }
@@ -84,7 +86,9 @@ int psp2sgx_pb_init(struct psp2sgx_device *sgx)
 		return err;
 	pb->pages = PB_PAGES;
 	size = PB_TABLE_BYTES + pb->pages * SZ_4K + PB_SLOT_BYTES;
-	err = psp2sgx_cdram_reserve(sgx, size, PAGE_SIZE, &pb->node);
+	err = psp2sgx_cdram_reserve(sgx, size, SZ_4M, &pb->node);
+	if (err)
+		err = psp2sgx_cdram_reserve(sgx, size, PAGE_SIZE, &pb->node);
 	if (err) {
 		dev_err(sgx->dev, "the parameter buffer needs %u KiB of CDRAM (%d): the device tree's cdram_gpu region and psp2sgx.cdram=1\n",
 			size >> 10, err);
@@ -97,19 +101,36 @@ int psp2sgx_pb_init(struct psp2sgx_device *sgx)
 		return err;
 
 	pb->npde = DIV_ROUND_UP(size, SGX_MMU_PDE_SPAN);
+	pb->pt4m = dma_alloc_wc(sgx->dev, SGX_MMU_PAGE_SIZE, &pb->pt4m_dma, GFP_KERNEL);
+	if (pb->pt4m)
+		memset(pb->pt4m, 0, SGX_MMU_PAGE_SIZE);
 	for (n = 0; n < pb->npde; n++) {
+		u32 base_off = n * SGX_MMU_PDE_SPAN;
+
+		if (pb->pt4m && IS_ALIGNED(pb->node.start + base_off, SGX_MMU_PDE_SPAN) &&
+		    size - base_off >= SGX_MMU_PDE_SPAN) {
+			pb->pt4m[n * 4] = (u32)(pb->node.start + base_off) | SGX_MMU_PTE_VALID;
+			pb->pd[n] = (u32)(pb->pt4m_dma + n * 16) | SGX_MMU_PDE_VALID |
+				    SGX_MMU_PDE_PAGE_4M;
+			continue;
+		}
 		pb->pt[n] = dma_alloc_wc(sgx->dev, SGX_MMU_PAGE_SIZE, &pb->pt_dma[n], GFP_KERNEL);
 		if (!pb->pt[n])
 			return -ENOMEM;
 		memset(pb->pt[n], 0, SGX_MMU_PAGE_SIZE);
 		for (p = 0; p < SGX_MMU_ENTRIES; p++) {
-			u32 off = n * SGX_MMU_PDE_SPAN + p * SGX_MMU_PAGE_SIZE;
+			u32 off = base_off + p * SGX_MMU_PAGE_SIZE;
 
 			if (off < size)
 				pb->pt[n][p] = (u32)(pb->node.start + off) | SGX_MMU_PTE_VALID;
 		}
+		pb->pd[n] = (u32)pb->pt_dma[n] | SGX_MMU_PDE_VALID;
 	}
 	wmb();
+	dev_info(sgx->dev, "parameter buffer at %pa (%u KiB): %u/%u PDEs mapped as 4 MiB\n",
+		 &pb->node.start, size >> 10,
+		 ({ u32 c = 0, i; for (i = 0; i < pb->npde; i++) if (pb->pd[i] & SGX_MMU_PDE_PAGE_4M) c++; c; }),
+		 pb->npde);
 
 	pb->table_va = PSP2SGX_SCENE_BASE;
 	pb->slot_va = PSP2SGX_SCENE_BASE + PB_TABLE_BYTES + pb->pages * SZ_4K;

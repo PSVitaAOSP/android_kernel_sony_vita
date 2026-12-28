@@ -218,6 +218,7 @@
 #define SGX_MMU_PDE_SPAN		(1u << SGX_MMU_PDE_SHIFT)
 #define SGX_MMU_ENTRIES			1024
 #define SGX_MMU_PDE_VALID		BIT(0)
+#define SGX_MMU_PDE_PAGE_4M		(5u << 1) /* PDE bits 3..1 = 5 (0xB with VALID) */
 #define SGX_MMU_PTE_VALID		BIT(0)
 #define SGX_MMU_PTE_WRITEONLY		BIT(1)
 #define SGX_MMU_PTE_READONLY		BIT(2)

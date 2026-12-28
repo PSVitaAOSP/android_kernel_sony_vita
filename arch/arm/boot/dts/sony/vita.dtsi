@@ -271,7 +271,9 @@
 		 * the kernel's own mapping.
 		 */
 		venezia_image: venezia-image@40800000 {
+			compatible = "shared-dma-pool";
 			reg = <0x40800000 0x400000>;
+			reusable;
 		};
 
 		/* the VIP's code and shared memory, aligned as the Vita OS's (0x40c00000) */

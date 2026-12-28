@@ -14,6 +14,7 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/soc/sony/vita-iftu2.h>
 #include <linux/spinlock.h>
 #include <linux/wait.h>
 
@@ -61,6 +62,8 @@ struct vita_iftu2 {
 	int irq;
 	spinlock_t lock;
 	bool busy;			/* under lock */
+	bool quiesced;			/* block new jobs across PERV_IFTU reset; under lock */
+	bool in_reset;			/* skip MMIO in abort while reset is asserted; under lock */
 	void (*done)(void *ctx);	/* the running job's; under lock */
 	void *ctx;
 	wait_queue_head_t idle;
@@ -68,6 +71,9 @@ struct vita_iftu2 {
 	struct completion run_done;
 	u32 last_status;		/* the last job's IFTU_STATUS */
 };
+
+static DEFINE_MUTEX(vita_iftu2_global_lock);
+static struct vita_iftu2 *vita_iftu2_global;
 
 static bool vita_iftu2_rgb(u32 format)
 {
@@ -151,7 +157,7 @@ int vita_iftu2_start(struct vita_iftu2 *iftu, const struct vita_iftu2_job *job,
 	if (ret)
 		return ret;
 	spin_lock_irqsave(&iftu->lock, flags);
-	if (iftu->busy) {
+	if (iftu->busy || iftu->quiesced) {
 		spin_unlock_irqrestore(&iftu->lock, flags);
 		return -EBUSY;
 	}
@@ -174,18 +180,70 @@ void vita_iftu2_abort(struct vita_iftu2 *iftu)
 	unsigned long flags;
 
 	spin_lock_irqsave(&iftu->lock, flags);
-	writel(0, iftu->regs + IFTU_INT_ENABLE);
-	writel(0, iftu->regs + IFTU_START);
-	writel(0, iftu->regs + IFTU_STATUS);
-	readl(iftu->regs + IFTU_STATUS);
+	if (!iftu->in_reset) {
+		writel(0, iftu->regs + IFTU_INT_ENABLE);
+		writel(0, iftu->regs + IFTU_START);
+		writel(0, iftu->regs + IFTU_STATUS);
+		readl(iftu->regs + IFTU_STATUS);
+	}
 	iftu->busy = false;
 	iftu->done = NULL;
 	iftu->ctx = NULL;
 	spin_unlock_irqrestore(&iftu->lock, flags);
 	synchronize_irq(iftu->irq);
-	wake_up(&iftu->idle);
+	wake_up_all(&iftu->idle);
 }
 EXPORT_SYMBOL_GPL(vita_iftu2_abort);
+
+/*
+ * Block new IFTU2 jobs, let any in-flight job finish (or abort it), and mask
+ * the IRQ across a caller-performed PERV_RESET + PERV_IFTU pulse.
+ * Must be paired with vita_iftu2_resume().
+ */
+void vita_iftu2_quiesce(void)
+{
+	struct vita_iftu2 *iftu;
+	unsigned long flags;
+	bool busy;
+
+	mutex_lock(&vita_iftu2_global_lock);
+	iftu = vita_iftu2_global;
+	if (!iftu)
+		return;
+	spin_lock_irqsave(&iftu->lock, flags);
+	iftu->quiesced = true;
+	busy = iftu->busy;
+	spin_unlock_irqrestore(&iftu->lock, flags);
+	if (busy && !wait_event_timeout(iftu->idle, !READ_ONCE(iftu->busy),
+					msecs_to_jiffies(100))) {
+		dev_warn(iftu->dev, "quiesce timed out with job in flight; aborting\n");
+		vita_iftu2_abort(iftu);
+	}
+	disable_irq(iftu->irq);
+	spin_lock_irqsave(&iftu->lock, flags);
+	iftu->in_reset = true;
+	spin_unlock_irqrestore(&iftu->lock, flags);
+}
+EXPORT_SYMBOL_GPL(vita_iftu2_quiesce);
+
+void vita_iftu2_resume(void)
+{
+	struct vita_iftu2 *iftu = vita_iftu2_global;
+	unsigned long flags;
+
+	if (iftu) {
+		writel(0, iftu->regs + IFTU_STATUS);
+		readl(iftu->regs + IFTU_STATUS);
+		spin_lock_irqsave(&iftu->lock, flags);
+		iftu->in_reset = false;
+		iftu->quiesced = false;
+		spin_unlock_irqrestore(&iftu->lock, flags);
+		enable_irq(iftu->irq);
+		wake_up_all(&iftu->idle);
+	}
+	mutex_unlock(&vita_iftu2_global_lock);
+}
+EXPORT_SYMBOL_GPL(vita_iftu2_resume);
 
 /* IFTU2 takes well under a frame: a job unfinished after 100 ms is an error */
 int vita_iftu2_run(struct vita_iftu2 *iftu, const struct vita_iftu2_job *job)
@@ -196,7 +254,9 @@ int vita_iftu2_run(struct vita_iftu2 *iftu, const struct vita_iftu2_job *job)
 	init_completion(&run_done);
 	mutex_lock(&iftu->run_lock);
 	while ((ret = vita_iftu2_start(iftu, job, vita_iftu2_run_done, &run_done)) == -EBUSY) {
-		if (!wait_event_timeout(iftu->idle, !READ_ONCE(iftu->busy), msecs_to_jiffies(100))) {
+		if (!wait_event_timeout(iftu->idle,
+					!READ_ONCE(iftu->busy) && !READ_ONCE(iftu->quiesced),
+					msecs_to_jiffies(100))) {
 			ret = -ETIMEDOUT;
 			break;
 		}
@@ -232,7 +292,7 @@ static irqreturn_t vita_iftu2_irq(int irq, void *data)
 	iftu->done = NULL;
 	iftu->ctx = NULL;
 	spin_unlock(&iftu->lock);
-	wake_up(&iftu->idle);
+	wake_up_all(&iftu->idle);
 	done(ctx);
 	return IRQ_HANDLED;
 }
@@ -294,6 +354,14 @@ static void vita_iftu2_perv_set(void __iomem *reg, u32 bits, bool on)
 	readl(reg);
 }
 
+static void vita_iftu2_clear_global(void *data)
+{
+	mutex_lock(&vita_iftu2_global_lock);
+	if (vita_iftu2_global == data)
+		vita_iftu2_global = NULL;
+	mutex_unlock(&vita_iftu2_global_lock);
+}
+
 static int vita_iftu2_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -323,11 +391,19 @@ static int vita_iftu2_probe(struct platform_device *pdev)
 	if (irq < 0)
 		return irq;
 	/* SceLowio's IFTU start: an access before the reset is released aborts, and so do all after */
+	mutex_lock(&vita_iftu2_global_lock);
 	vita_iftu2_perv_set(gate + PERV_IFTU, 1, true);
 	vita_iftu2_perv_set(reset + PERV_IFTU, 1, false);
 	writel(0, iftu->regs + IFTU_STATUS);
 	iftu->irq = irq;
 	ret = devm_request_irq(dev, irq, vita_iftu2_irq, 0, dev_name(dev), iftu);
+	if (ret) {
+		mutex_unlock(&vita_iftu2_global_lock);
+		return ret;
+	}
+	vita_iftu2_global = iftu;
+	mutex_unlock(&vita_iftu2_global_lock);
+	ret = devm_add_action_or_reset(dev, vita_iftu2_clear_global, iftu);
 	if (ret)
 		return ret;
 	platform_set_drvdata(pdev, iftu);

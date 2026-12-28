@@ -903,6 +903,10 @@ static int compile(struct mk_compiler *c, const struct psp2sgx_mk_runtime *rt,
 			n++;
 		}
 	}
+	if (a->err == SGX_USSE_ENOSPC)
+		return -ENOSPC;
+	if (a->err < 0)
+		return -EINVAL;
 	if (c->nforward)
 		return -EINVAL;
 	/* the list's end: the round again */

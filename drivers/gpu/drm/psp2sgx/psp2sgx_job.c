@@ -1104,6 +1104,7 @@ static struct psp2sgx_mk_shape *mk_shape(struct psp2sgx_device *sgx,
 			if ((ops[i].op == SGX_MK_OP_WRITE || ops[i].op == SGX_MK_OP_SV_WRITE) &&
 			    !test_bit(i, s->var) && ops[i].value != s->ops[i].value) {
 				set_bit(i, s->var);
+				s->compiled = false;
 				*compile = true;
 			}
 		if (!s->compiled || s->generation != sgx->mk_generation)

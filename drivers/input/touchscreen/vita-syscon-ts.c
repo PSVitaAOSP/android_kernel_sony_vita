@@ -90,7 +90,12 @@ struct vita_syscon_ts {
 	int port_mask;
 	unsigned int front_idle;
 	unsigned int rear_idle;
+	bool rear_pending;
 };
+
+static unsigned int rear_min_force;
+module_param(rear_min_force, uint, 0644);
+MODULE_PARM_DESC(rear_min_force, "Minimum rear touchpad contact force (default 0)");
 
 struct touch_finger {
 	u8 id; // bit 8: invalid
@@ -482,12 +487,37 @@ static void vita_syscon_ts_rear_poll(struct input_dev *input_dev)
 	if (count < 0)
 		return;
 
+	if (rear_min_force > 0 && count > 0) {
+		int i, out = 0;
+
+		for (i = 0; i < count; i++) {
+			if (fingers[i].force >= rear_min_force)
+				fingers[out++] = fingers[i];
+		}
+		count = out;
+	}
+
 	if (count > 0) {
+		if (!ts->rear_pending && ts->rear_idle >= 30) {
+			/* Reject 1-poll phantom glitches (which trigger Android's pointer
+			 * Sprite# cursor and break HWC bypass) by re-checking in 16 ms. */
+			ts->rear_pending = true;
+			input_set_poll_interval(input_dev, 16);
+			return;
+		}
+		ts->rear_pending = false;
 		if (ts->rear_idle >= 30)
 			input_set_poll_interval(input_dev, 16);
 		ts->rear_idle = 0;
-	} else if (ts->rear_idle < 30 && ++ts->rear_idle == 30) {
-		input_set_poll_interval(input_dev, 300);
+	} else {
+		if (ts->rear_pending) {
+			ts->rear_pending = false;
+			ts->rear_idle = 30;
+			input_set_poll_interval(input_dev, 300);
+			return;
+		}
+		if (ts->rear_idle < 30 && ++ts->rear_idle == 30)
+			input_set_poll_interval(input_dev, 300);
 	}
 
 	vita_syscon_ts_report(input_dev, fingers, count,

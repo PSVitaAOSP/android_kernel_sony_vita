@@ -26,7 +26,7 @@ static int vita_reset_level(struct reset_controller_dev *rcdev,
 	u32 val;
 	const u32 mask = 1;
 
-	pr_info("vita_reset_level: id: %ld, assert: %d\n", id, assert);
+	pr_debug("vita_reset_level: id: %ld, assert: %d\n", id, assert);
 
 	spin_lock_irqsave(&vreset->lock, flags);
 

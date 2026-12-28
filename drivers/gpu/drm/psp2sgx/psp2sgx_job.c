@@ -656,7 +656,7 @@ struct psp2sgx_mk_shape {
 #define MK_SCRATCH	16384u		/* instructions a list may compile to */
 #define MK_CODE_GAP	128u		/* new code 1 KiB past what has run */
 #define MK_SHAPES_MAX	1024u
-#define MK_CREDITS	32u
+#define MK_CREDITS	16u
 #define MK_BANKS	(PSP2SGX_NUM_CORES + 2)
 /* a job's ops (its 3D twice, with the partial render) and what run_job adds */
 #define MK_BODY_MAX(steps)	((steps) * 3 + 256)

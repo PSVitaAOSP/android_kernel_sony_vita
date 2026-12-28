@@ -2516,8 +2516,14 @@ static void vita_vip_remove(struct platform_device *pdev)
 static int vita_vip_suspend(struct device *dev)
 {
 	struct vita_vip *vip = dev_get_drvdata(dev);
+	struct vip_ctx *ctx;
 
 	mutex_lock(&vip->lock);
+	ctx = vip->ctx;
+	if (ctx && (ctx->started || work_busy(&ctx->work))) {
+		mutex_unlock(&vip->lock);
+		return -EBUSY;
+	}
 	if (vip->on)
 		vip_off(vip);
 	mutex_unlock(&vip->lock);

@@ -130,6 +130,7 @@ enum {
 	SGX_MK_OP_WRITE_RELOAD,	/* reg = state[RELOAD] ? slot[n-1] : slot[n] (after OP_VALUE) */
 	SGX_MK_OP_STORE_STATE,	/* state[reg] = value (value < 0x80) */
 	SGX_MK_OP_WAIT_PAGES,	/* until TA_SCENES==D3_KICKS or (PAGE_STATUS>>16) <= value */
+	SGX_MK_OP_SKIP_PAGES,	/* if (PAGE_STATUS & 0xffff) >= value, jump reg ops on */
 	SGX_MK_OP_BIF_SLOT,	/* atomic BIF_BANK0 = (BIF_BANK0 & ~mask) | slot_val on all banks */
 	SGX_MK_OP_LAST = SGX_MK_OP_BIF_SLOT,
 };

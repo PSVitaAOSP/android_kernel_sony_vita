@@ -631,6 +631,11 @@ static bool ops_ok(const struct psp2sgx_mk_op *ops, u32 nops, const unsigned lon
 		case SGX_MK_OP_WAIT_PAGES:
 		case SGX_MK_OP_BIF_SLOT:
 			break;
+		case SGX_MK_OP_SKIP_PAGES:
+			t = target(ops, nops, n, op->reg);
+			if (t <= n + 1 || t == nops)
+				return false;
+			break;
 		default:
 			return false;
 		}
@@ -656,7 +661,8 @@ static bool ends_segment(u8 op)
 {
 	return op == SGX_MK_OP_WAIT_EVENT || op == SGX_MK_OP_WAIT_TA ||
 	       op == SGX_MK_OP_SKIP_EVENT || op == SGX_MK_OP_WAIT_STATE ||
-	       op == SGX_MK_OP_WAIT_PAGES || op == SGX_MK_OP_JUMP;
+	       op == SGX_MK_OP_WAIT_PAGES || op == SGX_MK_OP_SKIP_PAGES ||
+	       op == SGX_MK_OP_JUMP;
 }
 
 u32 psp2sgx_mk_values(u32 *slot, const struct psp2sgx_mk_op *ops, u32 nops,
@@ -990,6 +996,34 @@ static int compile(struct mk_compiler *c, const struct psp2sgx_mk_runtime *rt,
 			patch(a, met, sgx_usse_here(a));
 			sgx_usse_st(a, AL, R(0), IMM(SGX_MK_PROGRESS), IMM(1));
 			var++;
+			n++;
+		} else if (n < nops && ops[n].op == SGX_MK_OP_SKIP_PAGES) {
+			/*
+			 * Non-blocking DPM allocation check after WAIT_STATE(3D_DONE):
+			 * if (PAGE_STATUS & 0xffff) >= value, jump forward reg ops
+			 * directly into the partial render; else fall through to retry
+			 * RESTART once.
+			 */
+			const struct psp2sgx_mk_op *op = &ops[n];
+			u32 stay;
+
+			c->code[n] = sgx_usse_here(a);
+			if (c->nforward == FORWARD_MAX)
+				return -EINVAL;
+			sgx_usse_ldr(a, R(12), SGX_DPM_PAGE_STATUS, 0);
+			sgx_usse_wdf(a, 0);
+			sgx_usse_limm(a, AL, R(13), 0xffff);
+			sgx_usse_bitop(a, AL, SGX_USSE_AND, R(12), R(12), R(13), 0);
+			sgx_usse_limm(a, AL, R(14), op->value);
+			sub(a, R(15), R(12), R(14));
+			negative(a, R(15), R(13));
+			stay = a->len;
+			sgx_usse_ba_index(a, SGX_USSE_P0, 0);
+			sgx_usse_st(a, AL, R(0), IMM(SGX_MK_PROGRESS), IMM(1));
+			c->forward[c->nforward].at = a->len;
+			c->forward[c->nforward++].target = n + op->reg;
+			sgx_usse_ba_index(a, AL, 0);
+			patch(a, stay, sgx_usse_here(a));
 			n++;
 		} else if (n < nops && ops[n].op == SGX_MK_OP_SKIP_EVENT) {
 			/*

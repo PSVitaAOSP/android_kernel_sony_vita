@@ -3253,8 +3253,8 @@ static int vita_display_resume(struct device *dev)
 
 	if (!vd->bound)
 		return 0;
-	ret = drm_mode_config_helper_resume(&vd->drm);
 	vd->suspending = false;
+	ret = drm_mode_config_helper_resume(&vd->drm);
 	return ret;
 }
 

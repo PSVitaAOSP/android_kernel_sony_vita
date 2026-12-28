@@ -507,6 +507,16 @@ struct drm_gem_object *psp2sgx_cdram_create(struct psp2sgx_device *sgx,
 					     size >> 10);
 		return ERR_PTR(-ENOMEM);
 	}
+	err = cdram_clear(cbo->node.start, size);
+	if (err) {
+		mutex_lock(&c->lock);
+		c->used -= size;
+		c->objects--;
+		drm_mm_remove_node(&cbo->node);
+		mutex_unlock(&c->lock);
+		kfree(cbo);
+		return ERR_PTR(err);
+	}
 
 	obj = &cbo->base;
 	obj->funcs = &psp2sgx_cdram_funcs;

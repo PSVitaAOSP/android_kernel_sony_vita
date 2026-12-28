@@ -1216,7 +1216,7 @@ static u32 mk_hash(const struct psp2sgx_mk_op *ops, u32 n, u8 stream)
 static int mk_body_split(struct psp2sgx_job *job)
 {
 	const struct psp2sgx_pb *pb = &job->sgx->pb;
-	u32 page_budget = pb->pds_threshold > 1024 ? pb->pds_threshold - 1024 : 0;
+	u32 page_budget = pb->pds_threshold / 2;
 	u32 after_ta = U32_MAX, handoff = U32_MAX, end = U32_MAX, i;
 
 	if (job->transfer || job->mk_wait_ta == U32_MAX)
@@ -1248,7 +1248,7 @@ static int mk_body_split(struct psp2sgx_job *job)
 		mk_ta_prefix(&m);
 		for (i = 0; i < handoff && !m.err; i++) {
 			const struct psp2sgx_step *s = &job->steps[i];
-			u32 wait = m.n, skip;
+			u32 wait = m.n, skip, skip_pages, retry_wait, done_idx;
 
 			if (s->kind != STEP_WAIT || s->what != WAIT_TA) {
 				mk_step(&m, job, s, false, NULL);
@@ -1257,16 +1257,31 @@ static int mk_body_split(struct psp2sgx_job *job)
 			mk_add(&m, SGX_MK_OP_WAIT_TA, 0, SGX_EVENT_TA_FINISHED,
 			       SGX_EVENT_DPM_OUT_OF_MEMORY);
 			/* On rare DPM OOM: wait for any prior 3D to finish and free its
-			 * pages, then re-check TA_FINISHED before aborting into a partial. */
+			 * pages, then re-check TA_FINISHED. If allocated pages dropped
+			 * under pds_threshold, try one RESTART before aborting into a
+			 * partial render (prevents unnecessary aborts on overlap OOM). */
 			job->mk_ta_oom_wait_idx = (u16)m.n;
 			mk_add(&m, SGX_MK_OP_WAIT_STATE, SGX_MK_3D_DONE, 0, 0);
 			skip = m.n;
 			mk_add(&m, SGX_MK_OP_SKIP_EVENT, 0, SGX_EVENT_TA_FINISHED,
 			       SGX_EVENT_DPM_OUT_OF_MEMORY);
+			skip_pages = m.n;
+			mk_add(&m, SGX_MK_OP_SKIP_PAGES, 0, 0, pb->pds_threshold);
+			mk_add(&m, SGX_MK_OP_SAVE_STALLED, 0, 0, 0);
+			mk_clear_event(&m, SGX_EVENT_DPM_OUT_OF_MEMORY);
+			mk_add(&m, SGX_MK_OP_WRITE_STALLED, SGX_DPM_OUTOFMEM, 0,
+			       SGX_DPM_OUTOFMEM_RESTART);
+			mk_write(&m, SGX_DPM_OUTOFMEM, SGX_DPM_OUTOFMEM_RESTART);
+			retry_wait = m.n;
+			mk_add(&m, SGX_MK_OP_WAIT_TA, 0, SGX_EVENT_TA_FINISHED,
+			       SGX_EVENT_DPM_OUT_OF_MEMORY);
+			m.ops[skip_pages].reg = m.n - skip_pages;
 			mk_3d_prefix(&m);
 			mk_partial(&m, job, after_ta + 1, end, wait, NULL);
-			m.ops[wait].reg = m.n - wait;
-			m.ops[skip].reg = m.n - skip;
+			done_idx = m.n;
+			m.ops[wait].reg = done_idx - wait;
+			m.ops[skip].reg = done_idx - skip;
+			m.ops[retry_wait].reg = done_idx - retry_wait;
 			if (s->mask != SGX_EVENT_TA_FINISHED || s->value != SGX_EVENT_TA_FINISHED)
 				mk_add(&m, SGX_MK_OP_POLL, s->reg, s->mask, s->value);
 		}
@@ -1799,6 +1814,18 @@ static void mk_stopped(struct psp2sgx_device *sgx, const char *why)
 		READ_ONCE(st[SGX_MK_TA_DONE]), READ_ONCE(st[SGX_MK_3D_DONE]),
 		fault_3d ? "3D:" : "", fault, READ_ONCE(st[SGX_MK_VALUE]),
 		READ_ONCE(st[SGX_MK_RUNS]), READ_ONCE(st[SGX_MK_EVENT]));
+	dev_err(sgx->dev, "microkernel: DPM page_status %#x abort_mtile %#x stalled %#x cores_260 %#x %#x %#x %#x cores_720 %#x %#x %#x %#x\n",
+		sgx_read(sgx, SGX_DPM_PAGE_STATUS),
+		sgx_read(sgx, SGX_DPM_ABORT_STATUS_MTILE),
+		READ_ONCE(st[SGX_MK_STALLED]),
+		sgx_read(sgx, SGX_CORE_BANK(0) + SGX_MTE_260),
+		sgx_read(sgx, SGX_CORE_BANK(1) + SGX_MTE_260),
+		sgx_read(sgx, SGX_CORE_BANK(2) + SGX_MTE_260),
+		sgx_read(sgx, SGX_CORE_BANK(3) + SGX_MTE_260),
+		sgx_read(sgx, SGX_CORE_BANK(0) + SGX_DPM_ABORT_STATUS_MTILE),
+		sgx_read(sgx, SGX_CORE_BANK(1) + SGX_DPM_ABORT_STATUS_MTILE),
+		sgx_read(sgx, SGX_CORE_BANK(2) + SGX_DPM_ABORT_STATUS_MTILE),
+		sgx_read(sgx, SGX_CORE_BANK(3) + SGX_DPM_ABORT_STATUS_MTILE));
 	if (sgx_read(sgx, SGX_MASTER_EVENT_STATUS) &
 	    (SGX_EVENT_DPM_OUT_OF_MEMORY_MT | SGX_EVENT_DPM_OUT_OF_MEMORY_GBL))
 		dev_err(sgx->dev, "microkernel: the parameter buffer ran out: a render binned more than its %u pages hold (DPM_PAGE_STATUS %#x)\n",

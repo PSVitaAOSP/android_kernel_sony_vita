@@ -74,6 +74,12 @@ enum {
 	SGX_MK_STALLED,		/* GPU: the register index of the stalled TA's core bank */
 	SGX_MK_PARTIALS,	/* GPU: partial renders run */
 	SGX_MK_LATE,		/* GPU: runs ended for a job found after BUSY 0 */
+	SGX_MK_TA_DONE,		/* GPU: TA stream completions (and serial jobs) */
+	SGX_MK_3D_DONE,		/* GPU: 3D stream completions (and serial jobs) */
+	SGX_MK_RELOAD,		/* GPU: nonzero if current scene ran a partial render */
+	SGX_MK_TA_BUSY,		/* GPU: nonzero while a split TA is in flight */
+	SGX_MK_TA_SCENES,	/* GPU: split TAs binned and stored */
+	SGX_MK_D3_KICKS,	/* GPU: split 3Ds started */
 	SGX_MK_STATE_WORDS,
 };
 
@@ -117,7 +123,12 @@ enum {
 	SGX_MK_OP_COPY_STALLED,	/* reg = the stalled core bank's register mask */
 	SGX_MK_OP_SETTLE,	/* until the TA signature reads the same value spins apart */
 	SGX_MK_OP_DELAY,	/* value spins */
-	SGX_MK_OP_LAST = SGX_MK_OP_DELAY,
+	SGX_MK_OP_WAIT_STATE,	/* until (s32)(state[reg] - slot) >= 0, yielding if not met */
+	SGX_MK_OP_WRITE_RELOAD,	/* reg = state[RELOAD] ? slot[n-1] : slot[n] (after OP_VALUE) */
+	SGX_MK_OP_STORE_STATE,	/* state[reg] = value (value < 0x80) */
+	SGX_MK_OP_WAIT_TA_IDLE,	/* until state[SGX_MK_TA_BUSY] == 0, yielding if not met */
+	SGX_MK_OP_WAIT_PAGES,	/* until TA_SCENES==D3_KICKS or (PAGE_STATUS>>16) <= value */
+	SGX_MK_OP_LAST = SGX_MK_OP_WAIT_PAGES,
 };
 
 #define SGX_MK_VAR		1u	/* a WRITE's mask: its value comes from the data slot */
@@ -131,7 +142,8 @@ struct psp2sgx_mk_op {
 static inline bool psp2sgx_mk_is_var(const struct psp2sgx_mk_op *op,
 				     const unsigned long *variable, u32 n)
 {
-	if (op->op == SGX_MK_OP_VALUE)
+	if (op->op == SGX_MK_OP_VALUE || op->op == SGX_MK_OP_WAIT_STATE ||
+	    op->op == SGX_MK_OP_WRITE_RELOAD)
 		return true;
 	return (op->op == SGX_MK_OP_WRITE || op->op == SGX_MK_OP_SV_WRITE) &&
 	       ((op->mask & SGX_MK_VAR) || (variable && test_bit(n, variable)));

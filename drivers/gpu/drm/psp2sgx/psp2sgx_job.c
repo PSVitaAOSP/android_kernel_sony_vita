@@ -38,6 +38,11 @@ static bool stats;
 module_param(stats, bool, 0644);
 MODULE_PARM_DESC(stats, "report job times and busy cycles every 2000 jobs");
 
+/* psp2sgx.overlap=1: overlap next job's TA with current job's 3D on the dual-stream microkernel */
+static bool overlap = true;
+module_param(overlap, bool, 0644);
+MODULE_PARM_DESC(overlap, "overlap TA of next render with 3D of current render (default: 1)");
+
 /*
  * STEP_AFTER_TA and STEP_RENDER_END bound what a partial render repeats; STEP_HANDOFF is the
  * DPM's hand-over from the TA to the 3D (mk_handoff)
@@ -78,6 +83,10 @@ struct psp2sgx_job {
 	/* the steps as microkernel operations */
 	struct psp2sgx_mk_op *mk_ops;
 	u32 mk_nops;
+	struct psp2sgx_mk_op *mk_ta_ops;	/* split TA body for overlapped execution */
+	u32 mk_ta_nops;
+	struct psp2sgx_mk_op *mk_3d_ops;	/* split 3D body for overlapped execution */
+	u32 mk_3d_nops;
 	u32 mk_dpm3d;			/* where the 3D's free-list load goes, the first time */
 	u32 mk_wait_ta, mk_part_end;	/* the TA's wait, the op after its partial render */
 	u32 mk_count;			/* DONE once the job is done */
@@ -336,16 +345,14 @@ static void wait_3d_idle(struct job_build *b)
 	unsigned int n;
 
 	/*
-	 * Core 0 runs the microkernel event program through its own PDS: if any
-	 * enabled PDS event latches during the run (e.g. overlapped TA/kick),
-	 * core 0's PDS clock reads busy (0x8880) until the run exits. Checking
-	 * ISP2 | TSP | PBE on core 0 avoids self-deadlocking while still
-	 * confirming the 3D pixel pipeline drained.
+	 * Check only 3D-exclusive pixel pipeline units (ISP2 | TSP | PBE) on
+	 * every core: PDS is shared with the microkernel event program on core 0
+	 * and with an overlapped TA running on cores 0..3. Leaving PDS out avoids
+	 * stalling or deadlocking while still confirming 3D pixel work drained.
 	 */
 	for (n = 0; n < PSP2SGX_NUM_CORES; n++)
 		wait_reg(b, SGX_CORE_BANK(n) + SGX_CLKGATESTATUS,
-			 n ? SGX_CLKGATESTATUS_3D_UNITS :
-			     (SGX_CLKGATESTATUS_3D_UNITS & ~SGX_CLKGATESTATUS_PDS),
+			 SGX_CLKGATESTATUS_3D_UNITS & ~SGX_CLKGATESTATUS_PDS,
 			 0, WAIT_OTHER);
 }
 
@@ -380,12 +387,6 @@ static void ta_done(struct job_build *b)
 	write_reg(b, SGX_MASTER_VDM_BATCH_NUM, 0);
 	write_reg(b, SGX_VDM_BATCH_NUM, 1);
 	write_reg(b, SGX_VDM_BATCH_NUM, 0);
-}
-
-static void tpc_flushed(struct job_build *b)
-{
-	write_reg(b, SGX_SOFT_RESET, SGX_SOFT_RESET_ISP2);
-	write_reg(b, SGX_SOFT_RESET, 0);
 }
 
 /* Between a TA and its 3D: the DPM's hand-over, mk_handoff() at the list's build */
@@ -515,7 +516,8 @@ static int build_render(struct job_build *b,
 			    met & SGX_EVENT2_TE_RGNHDR_INIT_COMPLETE)
 				wait_rgnhdr_init(b);
 			if (op->reg == SGX_EVENT_STATUS && met & SGX_EVENT_TPC_FLUSH) {
-				tpc_flushed(b);
+				write_reg(b, SGX_EVENT_HOST_CLEAR, SGX_EVENT_TPC_FLUSH);
+				clear_cores(b, SGX_EVENT_HOST_CLEAR, SGX_EVENT_TPC_FLUSH);
 				dpm_ta_to_3d(b);
 			}
 			if (event && met & SGX_EVENT_PIXELBE_END_RENDER) {
@@ -580,25 +582,12 @@ static int build_steps(struct psp2sgx_job *job, const struct drm_psp2sgx_submit 
 	/* room for a render's clears in every core and what the kernel adds; more fails */
 	job->max_steps = args->nr_cmds * 2 + 64 * (PSP2SGX_NUM_CORES + 2);
 	job->steps = job->sgx->build_steps;
-	/*
-	 * What Sony's microkernel writes before every TA and 3D kick (a
-	 * register trace of the shell): the USSE clocks forced on, and the
-	 * data master partitions, 3 vertex and 8 pixel.  The init value
-	 * 0x208200 allows none: on the DevKit the vertex tasks of a TA were
-	 * never served (USEn_SERV_VERTEX 0), core 0 took one VDM batch, cores 1
-	 * to 3 none, and TA_FINISHED never came (register dump, 2026-09-24).
-	 * The clocks go back to automatic gating when the job ends, as Sony's
-	 * do; a job that gives up early leaves them on.
-	 */
-	write_reg(&b, SGX_CLKGATECTL2, SGX_CLKGATECTL2_USE_ON);
-	write_reg(&b, SGX_DMS_CTRL, SGX_DMS_CTRL_JOB);
 
 	job->nr_variants = 0;
 	err = build_render(&b, cmds, args->nr_cmds);
 	if (err)
 		return err;
 	variant_values(&b);
-	write_reg(&b, SGX_CLKGATECTL2, SGX_CLKGATECTL2_AUTO);
 	return b.err;
 }
 
@@ -622,7 +611,10 @@ struct psp2sgx_mk_shape {
 	u32 hash, nops;
 	struct psp2sgx_mk_op *ops;	/* the values it was compiled with */
 	unsigned long *var;		/* the ops whose values come from the data slot */
+	u16 var_idx[SGX_MK_DATA_WORDS];	/* precomputed variable op indices (value_plan) */
+	u16 nvar;
 	u32 entry, generation;
+	u8 stream;
 	bool compiled;
 };
 
@@ -670,6 +662,24 @@ static void mk_slc(struct mk_build *m, u32 ctrl, u32 value, u32 event)
 	mk_add(m, SGX_MK_OP_WRITE, SGX_MASTER_SLC_EVENT_CLEAR, 0, event);
 }
 
+/*
+ * Combined atomic SLC request (Sony program A 0x10C1 / Azahar sgxd_recipe.c):
+ * writes FLUSH (and INVAL when low nibble is set), polls both events together,
+ * and clears them.  0x22=vertex, 0x11=all, 0x44=pixel, 0x10/0x20/0x40=flush only.
+ */
+static void mk_slc_req(struct mk_build *m, u32 value)
+{
+	u32 events = (value & 0x0fu) ? (SGX_SLC_EVENT_FLUSH | SGX_SLC_EVENT_INVAL)
+				     : SGX_SLC_EVENT_FLUSH;
+
+	mk_add(m, SGX_MK_OP_WRITE, SGX_MASTER_SLC_EVENT_CLEAR, 0, events);
+	mk_add(m, SGX_MK_OP_WRITE, SGX_MASTER_SLC_CTRL_FLUSH, 0, value);
+	if (value & 0x0fu)
+		mk_add(m, SGX_MK_OP_WRITE, SGX_MASTER_SLC_CTRL_INVAL, 0, value);
+	mk_add(m, SGX_MK_OP_POLL, SGX_MASTER_SLC_EVENT_STATUS, events, events);
+	mk_add(m, SGX_MK_OP_WRITE, SGX_MASTER_SLC_EVENT_CLEAR, 0, events);
+}
+
 static void mk_slc_flush(struct mk_build *m, bool inval)
 {
 	mk_slc(m, SGX_MASTER_SLC_CTRL_FLUSH, SGX_SLC_FLUSH_ALL, SGX_SLC_EVENT_FLUSH);
@@ -699,7 +709,9 @@ static void mk_caches(struct mk_build *m, u32 pds)
 	mk_add(m, SGX_MK_OP_WRITE, SGX_EVENT_HOST_CLEAR2, 0, SGX_EVENT2_DCU_INVALCOMPLETE);
 	mk_add(m, SGX_MK_OP_WRITE, SGX_EVENT_HOST_CLEAR, 0, SGX_EVENT_TCU_INVALCOMPLETE);
 	mk_add(m, SGX_MK_OP_WRITE, SGX_MASTER_EVENT_HOST_CLEAR, 0, SGX_EVENT_TCU_INVALCOMPLETE);
-	mk_add(m, SGX_MK_OP_WRITE, SGX_TSP_PARAMETER_CACHE, 0, 1);
+	/* TSP parameter cache is 3D-side only: never invalidate while a 3D is in flight */
+	if (pds & SGX_PDS_CACHE_DSC_INV1)
+		mk_add(m, SGX_MK_OP_WRITE, SGX_TSP_PARAMETER_CACHE, 0, 1);
 	if (pds & SGX_PDS_CACHE_DSC_INV0)
 		mk_add(m, SGX_MK_OP_WRITE, SGX_PDS_INV0, 0, 1);
 	if (pds & SGX_PDS_CACHE_DSC_INV1)
@@ -747,6 +759,45 @@ static void mk_prefix(struct mk_build *m, struct psp2sgx_vm *vm, bool inval_tlb)
 	}
 	mk_slc_flush(m, true);
 	mk_caches(m, SGX_PDS_CACHE_CSC_INV | SGX_PDS_CACHE_DSC_INV0 | SGX_PDS_CACHE_DSC_INV1);
+}
+
+/*
+ * Overlapped TA prefix (Sony's ta-overlap / Azahar sgxd_recipe_ta_kick):
+ * broadcast cache invalidates (without polling DCU/TCU completion bits over an
+ * active 3D), PDS_INV0 + PDS_INV_CSC only, Sony's combined atomic SLC requests
+ * 0x22 then 0x11, clocks on, and BIF_TA_REQ_BASE.
+ */
+static void mk_ta_prefix(struct mk_build *m)
+{
+	unsigned int n;
+
+	for (n = 0; n < PSP2SGX_NUM_CORES; n++)
+		mk_add(m, SGX_MK_OP_POLL, SGX_CORE_BANK(n) + SGX_CLKGATESTATUS,
+		       SGX_CLKGATESTATUS_TA_UNITS, 0);
+	mk_add(m, SGX_MK_OP_WRITE, SGX_DCU_ICTRL, 0, 1);
+	mk_add(m, SGX_MK_OP_WRITE, SGX_TCU_ICTRL, 0, 1);
+	mk_add(m, SGX_MK_OP_WRITE, SGX_USE_CACHE, 0, 1);
+	mk_add(m, SGX_MK_OP_WRITE, SGX_PDS_INV0, 0, 1);
+	mk_add(m, SGX_MK_OP_WRITE, SGX_PDS_INV_CSC, 0, 1);
+	mk_add(m, SGX_MK_OP_POLL, SGX_PDS_CACHE_STATUS,
+	       SGX_PDS_CACHE_CSC_INV | SGX_PDS_CACHE_DSC_INV0,
+	       SGX_PDS_CACHE_CSC_INV | SGX_PDS_CACHE_DSC_INV0);
+	mk_add(m, SGX_MK_OP_WRITE, SGX_PDS_CACHE_HOST_CLEAR, 0,
+	       SGX_PDS_CACHE_CSC_INV | SGX_PDS_CACHE_DSC_INV0);
+	mk_slc_req(m, 0x22);
+	mk_slc_req(m, 0x11);
+	mk_add(m, SGX_MK_OP_WRITE, SGX_CLKGATECTL2, 0, SGX_CLKGATECTL2_USE_ON);
+	mk_add(m, SGX_MK_OP_WRITE, SGX_DMS_CTRL, 0, SGX_DMS_CTRL_JOB);
+	mk_add(m, SGX_MK_OP_WRITE, SGX_BIF_TA_REQ_BASE, 0, PSP2SGX_SCENE_BASE);
+}
+
+/* 3D prefix: runs with TA idle (after WAIT_TA_IDLE), matching Azahar sgxd_recipe_3d_kick */
+static void mk_3d_prefix(struct mk_build *m)
+{
+	mk_add(m, SGX_MK_OP_WRITE, SGX_CLKGATECTL2, 0, SGX_CLKGATECTL2_USE_ON);
+	mk_add(m, SGX_MK_OP_WRITE, SGX_DMS_CTRL, 0, SGX_DMS_CTRL_JOB);
+	mk_add(m, SGX_MK_OP_WRITE, SGX_BIF_3D_REQ_BASE, 0, PSP2SGX_SCENE_BASE);
+	mk_add(m, SGX_MK_OP_WRITE, SGX_BIF_ZLS_REQ_BASE, 0, PSP2SGX_SCENE_BASE);
 }
 
 /* A free-list load (DPM_TASK_TA_FREE or _3D_FREE) and its event, in every view */
@@ -821,16 +872,31 @@ static void mk_clear_event(struct mk_build *m, u32 bits)
 		mk_write(m, SGX_CORE_BANK(n) + SGX_EVENT_HOST_CLEAR, bits);
 }
 
-/* One DPM state request (dpm_state) */
-static void mk_dpm_state(struct mk_build *m, const struct psp2sgx_pb *pb, u32 context,
-			 u32 task, u32 event)
+/* One DPM state request (dpm_state); var_slot puts TABLE_BASE in the data slot */
+static void mk_dpm_state_slot(struct mk_build *m, const struct psp2sgx_pb *pb, bool var_slot,
+			      u32 context, u32 task, u32 event)
 {
 	mk_write(m, SGX_DPM_STATE_CONTEXT_ID, context);
-	mk_write(m, SGX_DPM_STATE_TABLE_BASE, pb->slot_va);
+	if (var_slot)
+		mk_add(m, SGX_MK_OP_WRITE, SGX_DPM_STATE_TABLE_BASE, SGX_MK_VAR, pb->slot_va);
+	else
+		mk_write(m, SGX_DPM_STATE_TABLE_BASE, pb->slot_va);
 	mk_clear_event(m, event);
 	mk_write(m, SGX_DPM_TASK_STATE, task);
 	mk_add(m, SGX_MK_OP_POLL, SGX_EVENT_STATUS, event, event);
 	mk_clear_event(m, event);
+}
+
+static void mk_dpm_state(struct mk_build *m, const struct psp2sgx_pb *pb, u32 context,
+			 u32 task, u32 event)
+{
+	mk_dpm_state_slot(m, pb, false, context, task, event);
+}
+
+static void mk_isp2_reset(struct mk_build *m)
+{
+	mk_write(m, SGX_SOFT_RESET, SGX_SOFT_RESET_ISP2);
+	mk_write(m, SGX_SOFT_RESET, 0);
 }
 
 /*
@@ -843,6 +909,7 @@ static void mk_handoff(struct mk_build *m, struct psp2sgx_job *job)
 	const struct psp2sgx_pb *pb = &job->sgx->pb;
 
 	mk_dpm_state(m, pb, DPM_CONTEXT_TA, SGX_DPM_TASK_STATE_STORE, SGX_EVENT_DPM_STATE_STORE);
+	mk_isp2_reset(m);
 	mk_dpm_state(m, pb, DPM_CONTEXT_3D_LOAD, SGX_DPM_TASK_STATE_LOAD, SGX_EVENT_DPM_STATE_LOAD);
 	job->mk_dpm3d = m->n;
 	mk_write(m, SGX_DPM_3D_DEALLOCATE, 3);		/* ENABLE | GLOBAL */
@@ -854,14 +921,18 @@ static void mk_handoff(struct mk_build *m, struct psp2sgx_job *job)
  * stored, cleared and loaded into the 3D's as a partial context, the binned pages freed, the
  * rendered tiles marked EMPTY (PARTIAL_RENDER, the SGX hardware notes)
  */
-static void mk_handoff_partial(struct mk_build *m, struct psp2sgx_job *job)
+static void mk_handoff_partial(struct mk_build *m, struct psp2sgx_job *job, bool var_slot)
 {
 	const struct psp2sgx_pb *pb = &job->sgx->pb;
 
 	/* after an abort Sony leaves DPM_LSS_PARTIAL_CONTEXT 0 (A 0x1421: sa9 bit 1) */
-	mk_dpm_state(m, pb, DPM_CONTEXT_TA, SGX_DPM_TASK_STATE_STORE, SGX_EVENT_DPM_STATE_STORE);
-	mk_dpm_state(m, pb, DPM_CONTEXT_TA, SGX_DPM_TASK_STATE_CLEAR, SGX_EVENT_DPM_STATE_CLEAR);
-	mk_dpm_state(m, pb, DPM_CONTEXT_3D_LOAD, SGX_DPM_TASK_STATE_LOAD, SGX_EVENT_DPM_STATE_LOAD);
+	mk_dpm_state_slot(m, pb, var_slot, DPM_CONTEXT_TA, SGX_DPM_TASK_STATE_STORE,
+			  SGX_EVENT_DPM_STATE_STORE);
+	mk_dpm_state_slot(m, pb, var_slot, DPM_CONTEXT_TA, SGX_DPM_TASK_STATE_CLEAR,
+			  SGX_EVENT_DPM_STATE_CLEAR);
+	mk_isp2_reset(m);
+	mk_dpm_state_slot(m, pb, var_slot, DPM_CONTEXT_3D_LOAD, SGX_DPM_TASK_STATE_LOAD,
+			  SGX_EVENT_DPM_STATE_LOAD);
 	mk_write(m, SGX_DPM_3D_DEALLOCATE, 3);
 	mk_write(m, SGX_DPM_PARTIAL_RENDER, 1);
 }
@@ -904,7 +975,7 @@ static void mk_step(struct mk_build *m, struct psp2sgx_job *job, const struct ps
 		break;
 	case STEP_HANDOFF:
 		if (partial)
-			mk_handoff_partial(m, job);
+			mk_handoff_partial(m, job, false);
 		else
 			mk_handoff(m, job);
 		break;
@@ -969,6 +1040,10 @@ static void mk_partial(struct mk_build *m, struct psp2sgx_job *job, u32 from, u3
 			       s->value & ~SGX_CLKGATESTATUS_PDS);
 			continue;
 		}
+		if (s->kind == STEP_HANDOFF && !copy) {
+			mk_handoff_partial(m, job, true);
+			continue;
+		}
 		mk_step(m, job, s, true, at);
 	}
 
@@ -990,14 +1065,22 @@ static void mk_partial(struct mk_build *m, struct psp2sgx_job *job, u32 from, u3
 			return;
 		}
 		mk_add(m, SGX_MK_OP_VALUE, 0, 0, job->variants[v].partial_reload);
-		mk_add(m, SGX_MK_OP_VALUE, 0, 0, job->variants[v].reload);
-		mk_add(m, SGX_MK_OP_SLOT_COPY, at[v] - m->n, part - m->n, 0);
-		copy[v] = m->n;
-		mk_add(m, SGX_MK_OP_SLOT_COPY, 0, final - m->n, 0);
+		if (copy) {
+			mk_add(m, SGX_MK_OP_VALUE, 0, 0, job->variants[v].reload);
+			mk_add(m, SGX_MK_OP_SLOT_COPY, at[v] - m->n, part - m->n, 0);
+			copy[v] = m->n;
+			mk_add(m, SGX_MK_OP_SLOT_COPY, 0, final - m->n, 0);
+		} else {
+			mk_add(m, SGX_MK_OP_SLOT_COPY, at[v] - m->n, part - m->n, 0);
+		}
 	}
+	if (!copy)
+		mk_add(m, SGX_MK_OP_COUNT, SGX_MK_RELOAD, 0, 0);
 
 	mk_add(m, SGX_MK_OP_COUNT, SGX_MK_PARTIALS, 0, 0);
 	mk_clear_event(m, SGX_EVENT_DPM_OUT_OF_MEMORY);
+	if (!copy)
+		mk_add(m, SGX_MK_OP_STORE_STATE, SGX_MK_TA_BUSY, 0, 1);
 	mk_add(m, SGX_MK_OP_WRITE_STALLED, SGX_DPM_OUTOFMEM, 0, SGX_DPM_OUTOFMEM_RESTART);
 	mk_write(m, SGX_DPM_OUTOFMEM, SGX_DPM_OUTOFMEM_RESTART);
 	mk_add(m, SGX_MK_OP_JUMP, wait - m->n, 0, 0);
@@ -1057,20 +1140,136 @@ static int mk_body(struct psp2sgx_job *job)
 	return 0;
 }
 
-static u32 mk_hash(const struct psp2sgx_mk_op *ops, u32 n)
+/*
+ * Split a render job into independent TA-stream and 3D-stream bodies so
+ * job N+1's TA can overlap job N's 3D.  Falls back gracefully (leaves
+ * mk_ta_ops/mk_3d_ops NULL) if a job does not match the standard TA->3D form.
+ */
+static int mk_body_split(struct psp2sgx_job *job)
 {
-	u32 h = n, i;
+	const struct psp2sgx_pb *pb = &job->sgx->pb;
+	u32 after_ta = U32_MAX, handoff = U32_MAX, end = U32_MAX, i;
+	u32 dummy[PSP2SGX_VARIANTS];
+
+	if (job->transfer || job->mk_wait_ta == U32_MAX)
+		return 0;
+	for (i = 0; i < job->nr_steps; i++) {
+		if (job->steps[i].kind == STEP_AFTER_TA && after_ta == U32_MAX)
+			after_ta = i;
+		if (job->steps[i].kind == STEP_HANDOFF && handoff == U32_MAX)
+			handoff = i;
+		if (job->steps[i].kind == STEP_RENDER_END && end == U32_MAX)
+			end = i;
+	}
+	if (after_ta == U32_MAX || handoff == U32_MAX || end == U32_MAX ||
+	    !(after_ta < handoff && handoff < end))
+		return 0;
+
+	/* 1. TA body: steps 0..handoff-1 + DPM TA state store (slot_va via SGX_MK_VAR) */
+	{
+		struct mk_build m = { .ops = job->sgx->build_ops,
+				      .max = MK_BODY_MAX(job->nr_steps) };
+
+		memset(dummy, 0xff, sizeof(dummy));
+		for (i = 0; i < handoff && !m.err; i++) {
+			const struct psp2sgx_step *s = &job->steps[i];
+			u32 wait = m.n;
+
+			if (s->kind != STEP_WAIT || s->what != WAIT_TA) {
+				mk_step(&m, job, s, false, dummy);
+				continue;
+			}
+			mk_add(&m, SGX_MK_OP_WAIT_TA, 0, SGX_EVENT_TA_FINISHED,
+			       SGX_EVENT_DPM_OUT_OF_MEMORY);
+			/* On rare DPM OOM: release TA_BUSY so any prior 3D can complete
+			 * WAIT_TA_IDLE and free its pages, then wait for that 3D to finish. */
+			mk_add(&m, SGX_MK_OP_STORE_STATE, SGX_MK_TA_BUSY, 0, 0);
+			mk_add(&m, SGX_MK_OP_WAIT_STATE, SGX_MK_3D_DONE, 0, 0);
+			mk_3d_prefix(&m);
+			mk_partial(&m, job, after_ta + 1, end, wait, NULL);
+			m.ops[wait].reg = m.n - wait;
+			if (s->mask != SGX_EVENT_TA_FINISHED || s->value != SGX_EVENT_TA_FINISHED)
+				mk_add(&m, SGX_MK_OP_POLL, s->reg, s->mask, s->value);
+		}
+		mk_dpm_state_slot(&m, pb, true, DPM_CONTEXT_TA, SGX_DPM_TASK_STATE_STORE,
+				  SGX_EVENT_DPM_STATE_STORE);
+		if (m.err)
+			return 0;
+		job->mk_ta_ops = kmemdup_array(m.ops, m.n, sizeof(*m.ops), GFP_KERNEL);
+		if (!job->mk_ta_ops)
+			return -ENOMEM;
+		job->mk_ta_nops = m.n;
+	}
+
+	/* 2. 3D body: ISP2 reset + DPM 3D state load + steps handoff+1..end */
+	{
+		struct mk_build m = { .ops = job->sgx->build_ops,
+				      .max = MK_BODY_MAX(job->nr_steps) };
+
+		memset(dummy, 0xff, sizeof(dummy));
+		mk_isp2_reset(&m);
+		mk_dpm_state_slot(&m, pb, true, DPM_CONTEXT_3D_LOAD, SGX_DPM_TASK_STATE_LOAD,
+				  SGX_EVENT_DPM_STATE_LOAD);
+		mk_write(&m, SGX_DPM_3D_DEALLOCATE, 3);
+		mk_write(&m, SGX_DPM_PARTIAL_RENDER, 0);
+		for (i = handoff + 1; i < job->nr_steps && !m.err; i++) {
+			const struct psp2sgx_step *s = &job->steps[i];
+
+			if (s->kind == STEP_WRITE && s->what) {
+				const struct psp2sgx_variant *v = &job->variants[s->what - 1];
+
+				if (mk_supervised(s->reg)) {
+					m.err = -EINVAL;
+					break;
+				}
+				mk_add(&m, SGX_MK_OP_VALUE, 0, 0, v->reload);
+				mk_add(&m, SGX_MK_OP_WRITE_RELOAD, s->reg, SGX_MK_VAR, v->base);
+			} else if (s->kind == STEP_BEFORE_3D) {
+				mk_add(&m, SGX_MK_OP_STORE_STATE, SGX_MK_RELOAD, 0, 0);
+				mk_slc_req(&m, 0x44);
+				mk_caches(&m, SGX_PDS_CACHE_CSC_INV | SGX_PDS_CACHE_DSC_INV1);
+				mk_slc_req(&m, 0x44);
+			} else if (s->kind == STEP_WAIT && s->what == WAIT_3D) {
+				mk_step(&m, job, s, false, dummy);
+				/* Wait for any overlapped TA to finish before 3D teardown (Azahar) */
+				mk_add(&m, SGX_MK_OP_WAIT_TA_IDLE, 0, 0, 0);
+			} else {
+				mk_step(&m, job, s, false, dummy);
+			}
+		}
+		if (m.err) {
+			kfree(job->mk_ta_ops);
+			job->mk_ta_ops = NULL;
+			job->mk_ta_nops = 0;
+			return 0;
+		}
+		job->mk_3d_ops = kmemdup_array(m.ops, m.n, sizeof(*m.ops), GFP_KERNEL);
+		if (!job->mk_3d_ops) {
+			kfree(job->mk_ta_ops);
+			job->mk_ta_ops = NULL;
+			job->mk_ta_nops = 0;
+			return -ENOMEM;
+		}
+		job->mk_3d_nops = m.n;
+	}
+	return 0;
+}
+
+static u32 mk_hash(const struct psp2sgx_mk_op *ops, u32 n, u8 stream)
+{
+	u32 h = jhash_2words(n, stream, 0), i;
 
 	for (i = 0; i < n; i++)
 		h = jhash_3words(ops[i].op, ops[i].reg, ops[i].mask, h);
 	return h;
 }
 
-static bool mk_same(const struct psp2sgx_mk_shape *s, const struct psp2sgx_mk_op *ops, u32 n)
+static bool mk_same(const struct psp2sgx_mk_shape *s, const struct psp2sgx_mk_op *ops,
+		    u32 n, u8 stream)
 {
 	u32 i;
 
-	if (s->nops != n)
+	if (s->nops != n || s->stream != stream)
 		return false;
 	for (i = 0; i < n; i++)
 		if (s->ops[i].op != ops[i].op || s->ops[i].reg != ops[i].reg ||
@@ -1093,6 +1292,7 @@ static void mk_shapes_free(struct psp2sgx_device *sgx)
 	}
 	sgx->mk_nshapes = 0;
 	memset(sgx->mk_slot_shape, 0, sizeof(sgx->mk_slot_shape));
+	memset(sgx->mk_slot_shape3, 0, sizeof(sgx->mk_slot_shape3));
 }
 
 /*
@@ -1102,13 +1302,13 @@ static void mk_shapes_free(struct psp2sgx_device *sgx)
  */
 static struct psp2sgx_mk_shape *mk_shape(struct psp2sgx_device *sgx,
 					 const struct psp2sgx_mk_op *ops, u32 n,
-					 bool *compile)
+					 u8 stream, bool *compile)
 {
-	u32 h = mk_hash(ops, n), i;
+	u32 h = mk_hash(ops, n, stream), i;
 	struct psp2sgx_mk_shape *s;
 
 	hash_for_each_possible(sgx->mk_shapes, s, node, h) {
-		if (s->hash != h || !mk_same(s, ops, n))
+		if (s->hash != h || !mk_same(s, ops, n, stream))
 			continue;
 		for (i = 0; i < n; i++)
 			if ((ops[i].op == SGX_MK_OP_WRITE || ops[i].op == SGX_MK_OP_SV_WRITE) &&
@@ -1136,6 +1336,7 @@ static struct psp2sgx_mk_shape *mk_shape(struct psp2sgx_device *sgx,
 	}
 	s->hash = h;
 	s->nops = n;
+	s->stream = stream;
 	hash_add(sgx->mk_shapes, &s->node, h);
 	sgx->mk_nshapes++;
 	*compile = true;
@@ -1180,6 +1381,26 @@ static int mk_flip(struct psp2sgx_device *sgx)
 	return 0;
 }
 
+static void mk_shape_plan(struct psp2sgx_mk_shape *s)
+{
+	u32 n;
+	u16 k = 0;
+
+	for (n = 0; n < s->nops && k < SGX_MK_DATA_WORDS; n++)
+		if (psp2sgx_mk_is_var(&s->ops[n], s->var, n))
+			s->var_idx[k++] = (u16)n;
+	s->nvar = k;
+}
+
+static void mk_fill_slot(u32 *slot, const struct psp2sgx_mk_op *ops,
+			 const struct psp2sgx_mk_shape *s)
+{
+	u16 k;
+
+	for (k = 0; k < s->nvar; k++)
+		slot[k] = ops[s->var_idx[k]].value;
+}
+
 static int mk_compile_shape(struct psp2sgx_device *sgx, struct psp2sgx_mk_shape *s)
 {
 	bool flipped = false;
@@ -1194,7 +1415,7 @@ static int mk_compile_shape(struct psp2sgx_device *sgx, struct psp2sgx_mk_shape 
 			len = psp2sgx_mk_compile(sgx->mk_scratch,
 						 min(MK_SCRATCH, SGX_MK_CODE_MAX - base), base,
 						 &sgx->mk.rt, s->ops, s->nops, s->var,
-						 SGX_MK_STREAM_TA);
+						 s->stream);
 		}
 		if (len != -ENOSPC || flipped)
 			break;
@@ -1206,6 +1427,7 @@ static int mk_compile_shape(struct psp2sgx_device *sgx, struct psp2sgx_mk_shape 
 	if (len < 0)
 		return len;
 	psp2sgx_mk_put_code(sgx, base, sgx->mk_scratch, len);
+	mk_shape_plan(s);
 	s->entry = base;
 	s->generation = sgx->mk_generation;
 	s->compiled = true;
@@ -1216,20 +1438,28 @@ static int mk_compile_shape(struct psp2sgx_device *sgx, struct psp2sgx_mk_shape 
 
 /*
  * A run for jobs published and not taken, unless one is running; fence_lock
- * held, so the CPU kicks once for each time the GPU cleared BUSY.  The job
- * before END, END before the look at BUSY: the GPU clears BUSY and then
- * reads END, so one of the two sees the other's write.
+ * held, so the CPU kicks once for each time the GPU cleared BUSY, and also
+ * when a new TA-stream job arrives while the 3D stream is waiting on a render
+ * and the TA stream is idle (RESUME == 0), so TA(N+1) immediately overlaps 3D(N)
+ * (Azahar sgxd_mkq.c).
  */
-static bool mk_kick_locked(struct psp2sgx_device *sgx)
+static bool mk_kick_locked(struct psp2sgx_device *sgx, bool ta_wakeup)
 {
 	u32 *st = sgx->mk.state;
+	bool idle;
 
 	mb();
-	if (READ_ONCE(st[SGX_MK_BUSY]) ||
-	    (READ_ONCE(st[SGX_MK_POS]) == READ_ONCE(st[SGX_MK_END]) &&
-	     READ_ONCE(st[SGX_MK_POS3]) == READ_ONCE(st[SGX_MK_END3])))
+	if (READ_ONCE(st[SGX_MK_POS]) == READ_ONCE(st[SGX_MK_END]) &&
+	    READ_ONCE(st[SGX_MK_POS3]) == READ_ONCE(st[SGX_MK_END3]))
 		return false;
-	WRITE_ONCE(st[SGX_MK_BUSY], 1);
+	idle = !READ_ONCE(st[SGX_MK_BUSY]);
+	if (!idle && !(ta_wakeup && READ_ONCE(st[SGX_MK_RESUME]) == 0 &&
+		       READ_ONCE(st[SGX_MK_POS]) != READ_ONCE(st[SGX_MK_END])))
+		return false;
+	if (idle) {
+		WRITE_ONCE(st[SGX_MK_BUSY], 1);
+		wmb();
+	}
 	psp2sgx_mk_kick(sgx);
 	return true;
 }
@@ -1319,9 +1549,12 @@ static void mk_stopped(struct psp2sgx_device *sgx, const char *why)
 	memcpy(prev_comm, sgx->mk_prev.comm, sizeof(prev_comm));
 	spin_unlock_irqrestore(&sgx->fence_lock, flags);
 
-	dev_err(sgx->dev, "microkernel stopped (%s): job %u of %u, done %u, resume %#x, fault %u, value %#x, runs %u, event %#x\n",
+	dev_err(sgx->dev, "microkernel stopped (%s): job %u of %u, done %u, resume %#x, 3d %u of %u resume3 %#x, ta_done %u 3d_done %u, fault %u, value %#x, runs %u, event %#x\n",
 		why, pos, READ_ONCE(st[SGX_MK_END]), READ_ONCE(st[SGX_MK_DONE]),
-		READ_ONCE(st[SGX_MK_RESUME]), fault, READ_ONCE(st[SGX_MK_VALUE]),
+		READ_ONCE(st[SGX_MK_RESUME]), READ_ONCE(st[SGX_MK_POS3]),
+		READ_ONCE(st[SGX_MK_END3]), READ_ONCE(st[SGX_MK_RESUME3]),
+		READ_ONCE(st[SGX_MK_TA_DONE]), READ_ONCE(st[SGX_MK_3D_DONE]),
+		fault, READ_ONCE(st[SGX_MK_VALUE]),
 		READ_ONCE(st[SGX_MK_RUNS]), READ_ONCE(st[SGX_MK_EVENT]));
 	if (sgx_read(sgx, SGX_MASTER_EVENT_STATUS) &
 	    (SGX_EVENT_DPM_OUT_OF_MEMORY_MT | SGX_EVENT_DPM_OUT_OF_MEMORY_GBL))
@@ -1449,7 +1682,7 @@ static bool mk_irq_hard(struct psp2sgx_device *sgx)
 	if (sgx->job_time.jobs >= 2000)
 		wake = true;
 	/* a run that found a job after it cleared BUSY ended for this */
-	if (mk_kick_locked(sgx))
+	if (mk_kick_locked(sgx, false))
 		sgx->mk_late_kicks++;
 	spin_unlock_irqrestore(&sgx->fence_lock, flags);
 	if (READ_ONCE(st[SGX_MK_FAULT]))
@@ -1489,87 +1722,218 @@ static int mk_publish(struct psp2sgx_job *job, struct dma_fence *fence)
 	struct psp2sgx_device *sgx = job->sgx;
 	struct mk_build m = { .ops = sgx->mk_list, .max = MK_LIST_MAX };
 	struct psp2sgx_vm *vm = job->vm;
-	struct psp2sgx_mk_shape *s;
-	u32 *st = sgx->mk.state, idx, i;
-	bool compile = false, first, load;
-	unsigned long flags;
-	int err;
-
+	u32 *st = sgx->mk.state, idx, idx3, i;
 	u32 tlb_gen = (u32)atomic_read(&vm->tlb_gen);
 	bool vm_changed = vm != sgx->current_vm;
 	bool inval_tlb = vm_changed || tlb_gen != sgx->current_tlb_gen;
+	bool can_split = overlap && sgx->pb.loaded && !job->transfer &&
+			 !vm_changed && !inval_tlb && job->mk_ta_ops && job->mk_3d_ops;
+	bool first, load = false;
+	unsigned long flags;
+	int err;
 
-	mk_prefix(&m, vm_changed ? vm : NULL, inval_tlb);
-	/* in the GPU's order: the first job to run loads the free lists */
-	load = !sgx->pb.loaded && job->mk_dpm3d <= job->mk_nops;
-	if (!job->transfer)
-		mk_dpm_ta(&m, &sgx->pb, load);
-	for (i = 0; i <= job->mk_nops; i++) {
-		if (load && i == job->mk_dpm3d)
-			mk_dpm_3d(&m, &sgx->pb);
-		/*
-		 * The first job loads the 3D's free list at its hand-over, which no partial
-		 * render may come before (no list load completes after one): it waits for its
-		 * TA alone, and running out of pages stops it (mk_stopped names that)
-		 */
-		if (load && i == job->mk_wait_ta) {
-			mk_add(&m, SGX_MK_OP_WAIT_EVENT, 0, SGX_EVENT_TA_FINISHED, 0);
-			i = job->mk_part_end - 1;
-			continue;
+	if (sgx->mk_nshapes + 2 > MK_SHAPES_MAX)
+		mk_shapes_free(sgx);
+
+	if (can_split) {
+		struct psp2sgx_mk_shape *s_ta, *s_3d;
+		bool compile_ta = false, compile_3d = false;
+		u32 seq = sgx->mk_end + 1;
+		u32 slot_va = sgx->pb.slot_va + (seq & 1) * 512;
+		u32 page_budget = sgx->pb.pds_threshold > 1024 ? sgx->pb.pds_threshold - 1024 : 0;
+
+		/* 1. Assemble & compile TA-stream list (overlaps prior 3D) */
+		mk_add(&m, SGX_MK_OP_WAIT_STATE, SGX_MK_3D_DONE, 0,
+		       seq >= 2 ? seq - 2 : 0);
+		mk_add(&m, SGX_MK_OP_WAIT_PAGES, 0, 0, page_budget);
+		mk_add(&m, SGX_MK_OP_STORE_STATE, SGX_MK_TA_BUSY, 0, 1);
+		mk_ta_prefix(&m);
+		for (i = 0; i < job->mk_ta_nops; i++) {
+			struct psp2sgx_mk_op op = job->mk_ta_ops[i];
+
+			if (op.op == SGX_MK_OP_WRITE &&
+			    op.reg == SGX_DPM_STATE_TABLE_BASE &&
+			    (op.mask & SGX_MK_VAR))
+				op.value = slot_va;
+			else if (op.op == SGX_MK_OP_WAIT_STATE &&
+				 op.reg == SGX_MK_3D_DONE)
+				op.value = seq - 1;
+			mk_add(&m, op.op, op.reg, op.mask, op.value);
 		}
-		if (i < job->mk_nops)
-			mk_add(&m, job->mk_ops[i].op, job->mk_ops[i].reg, job->mk_ops[i].mask,
-			       job->mk_ops[i].value);
-	}
-	/* the render's pixels and the TA's stores in memory, then done */
-	mk_slc_flush(&m, false);
-	mk_add(&m, SGX_MK_OP_DONE, 0, 0, 0);
-	if (m.err)
-		return m.err;
-	s = mk_shape(sgx, m.ops, m.n, &compile);
-	if (!s)
-		return -ENOMEM;
-	if (compile) {
-		err = mk_compile_shape(sgx, s);
-		if (err) {
-			dev_err_ratelimited(sgx->dev, "microkernel: a list of %u ops does not compile (%d)\n",
-					    m.n, err);
-			return err;
+		mk_slc_req(&m, 0x10);
+		mk_add(&m, SGX_MK_OP_STORE_STATE, SGX_MK_TA_BUSY, 0, 0);
+		mk_add(&m, SGX_MK_OP_COUNT, SGX_MK_TA_SCENES, 0, 0);
+		mk_add(&m, SGX_MK_OP_COUNT, SGX_MK_TA_DONE, 0, 0);
+		if (m.err)
+			return m.err;
+		s_ta = mk_shape(sgx, m.ops, m.n, SGX_MK_STREAM_TA, &compile_ta);
+		if (!s_ta)
+			return -ENOMEM;
+		if (compile_ta) {
+			err = mk_compile_shape(sgx, s_ta);
+			if (err) {
+				dev_err_ratelimited(sgx->dev, "microkernel: TA list of %u ops does not compile (%d)\n",
+						    m.n, err);
+				return err;
+			}
 		}
+		idx = sgx->mk_end % SGX_MK_JOBS_MAX;
+		mk_fill_slot(sgx->mk.region + SGX_MK_SLOTS + idx * SGX_MK_DATA_WORDS * 4,
+			     m.ops, s_ta);
+
+		/* 2. Assemble & compile 3D-stream list (runs after TA finishes) */
+		m.n = 0;
+		m.err = 0;
+		mk_add(&m, SGX_MK_OP_WAIT_STATE, SGX_MK_TA_DONE, 0, seq);
+		mk_add(&m, SGX_MK_OP_WAIT_TA_IDLE, 0, 0, 0);
+		mk_add(&m, SGX_MK_OP_COUNT, SGX_MK_D3_KICKS, 0, 0);
+		mk_3d_prefix(&m);
+		for (i = 0; i < job->mk_3d_nops; i++) {
+			struct psp2sgx_mk_op op = job->mk_3d_ops[i];
+
+			if (op.op == SGX_MK_OP_WRITE &&
+			    op.reg == SGX_DPM_STATE_TABLE_BASE &&
+			    (op.mask & SGX_MK_VAR))
+				op.value = slot_va;
+			mk_add(&m, op.op, op.reg, op.mask, op.value);
+		}
+		mk_slc_req(&m, 0x10);
+		mk_add(&m, SGX_MK_OP_DONE, 0, 0, 0);
+		mk_add(&m, SGX_MK_OP_COUNT, SGX_MK_3D_DONE, 0, 0);
+		if (m.err)
+			return m.err;
+		s_3d = mk_shape(sgx, m.ops, m.n, SGX_MK_STREAM_3D, &compile_3d);
+		if (!s_3d)
+			return -ENOMEM;
+		if (compile_3d) {
+			err = mk_compile_shape(sgx, s_3d);
+			if (err) {
+				dev_err_ratelimited(sgx->dev, "microkernel: 3D list of %u ops does not compile (%d)\n",
+						    m.n, err);
+				return err;
+			}
+			/* If compiling s_3d triggered mk_flip(), recompile s_ta into the new space */
+			if (s_ta->generation != sgx->mk_generation) {
+				err = mk_compile_shape(sgx, s_ta);
+				if (err)
+					return err;
+			}
+		}
+		idx3 = sgx->mk_end3 % SGX_MK_JOBS_MAX;
+		mk_fill_slot(sgx->mk.region + SGX_MK_SLOTS3 + idx3 * SGX_MK_DATA_WORDS * 4,
+			     m.ops, s_3d);
+		((u32 *)(sgx->mk.region + SGX_MK_JOBS))[idx] = s_ta->entry;
+		((u32 *)(sgx->mk.region + SGX_MK_JOBS3))[idx3] = s_3d->entry;
+		sgx->mk_slot_shape[idx] = s_ta;
+		sgx->mk_slot_shape3[idx3] = s_3d;
+
+		spin_lock_irqsave(&sgx->fence_lock, flags);
+		if (fence) {
+			dma_fence_init(fence, &psp2sgx_fence_ops, &sgx->fence_lock,
+				       sgx->fence_context, ++sgx->emit_seqno);
+			job->seqno = lower_32_bits(sgx->emit_seqno);
+			dma_fence_put(job->done);
+			job->done = dma_fence_get(fence);
+		}
+		job->mk_count = ++sgx->mk_end;
+		sgx->mk_end3++;
+		job->started = ktime_get();
+		first = list_empty(&sgx->mk_jobs);
+		list_add_tail(&job->mk_link, &sgx->mk_jobs);
+		if (first)
+			mk_arm(sgx);
+		wmb();
+		WRITE_ONCE(st[SGX_MK_END3], sgx->mk_end3);
+		WRITE_ONCE(st[SGX_MK_END], sgx->mk_end);
+		mk_kick_locked(sgx, true);
+		spin_unlock_irqrestore(&sgx->fence_lock, flags);
+		return 0;
 	}
 
-	idx = sgx->mk_end % SGX_MK_JOBS_MAX;
-	psp2sgx_mk_values(sgx->mk.region + SGX_MK_SLOTS + idx * SGX_MK_DATA_WORDS * 4,
-			  m.ops, m.n, s->var);
-	((u32 *)(sgx->mk.region + SGX_MK_JOBS))[idx] = s->entry;
-	sgx->mk_slot_shape[idx] = s;
-	if (vm != sgx->current_vm) {
-		psp2sgx_vm_put(sgx->current_vm);
-		sgx->current_vm = psp2sgx_vm_get(vm);
-	}
-	sgx->current_tlb_gen = tlb_gen;
+	/* Serial path: first PB load, VM switch, TLB invalidate, transfer, or overlap=0 */
+	{
+		struct psp2sgx_mk_shape *s;
+		bool compile = false;
 
-	spin_lock_irqsave(&sgx->fence_lock, flags);
-	if (fence) {
-		dma_fence_init(fence, &psp2sgx_fence_ops, &sgx->fence_lock,
-			       sgx->fence_context, ++sgx->emit_seqno);
-		job->seqno = lower_32_bits(sgx->emit_seqno);
-		dma_fence_put(job->done);
-		job->done = dma_fence_get(fence);
+		mk_add(&m, SGX_MK_OP_WAIT_STATE, SGX_MK_3D_DONE, 0, sgx->mk_end);
+		mk_prefix(&m, vm_changed ? vm : NULL, inval_tlb);
+		if (!job->transfer) {
+			mk_add(&m, SGX_MK_OP_WRITE, SGX_CLKGATECTL2, 0, SGX_CLKGATECTL2_USE_ON);
+			mk_add(&m, SGX_MK_OP_WRITE, SGX_DMS_CTRL, 0, SGX_DMS_CTRL_JOB);
+		}
+		/* in the GPU's order: the first job to run loads the free lists */
+		load = !sgx->pb.loaded && job->mk_dpm3d <= job->mk_nops;
+		if (!job->transfer)
+			mk_dpm_ta(&m, &sgx->pb, load);
+		for (i = 0; i <= job->mk_nops; i++) {
+			if (load && i == job->mk_dpm3d)
+				mk_dpm_3d(&m, &sgx->pb);
+			/*
+			 * The first job loads the 3D's free list at its hand-over, which no partial
+			 * render may come before (no list load completes after one): it waits for its
+			 * TA alone, and running out of pages stops it (mk_stopped names that)
+			 */
+			if (load && i == job->mk_wait_ta) {
+				mk_add(&m, SGX_MK_OP_WAIT_EVENT, 0, SGX_EVENT_TA_FINISHED, 0);
+				i = job->mk_part_end - 1;
+				continue;
+			}
+			if (i < job->mk_nops)
+				mk_add(&m, job->mk_ops[i].op, job->mk_ops[i].reg,
+				       job->mk_ops[i].mask, job->mk_ops[i].value);
+		}
+		/* the render's pixels and the TA's stores in memory, then done */
+		mk_slc_flush(&m, false);
+		mk_add(&m, SGX_MK_OP_DONE, 0, 0, 0);
+		mk_add(&m, SGX_MK_OP_COUNT, SGX_MK_TA_DONE, 0, 0);
+		mk_add(&m, SGX_MK_OP_COUNT, SGX_MK_3D_DONE, 0, 0);
+		if (m.err)
+			return m.err;
+		s = mk_shape(sgx, m.ops, m.n, SGX_MK_STREAM_TA, &compile);
+		if (!s)
+			return -ENOMEM;
+		if (compile) {
+			err = mk_compile_shape(sgx, s);
+			if (err) {
+				dev_err_ratelimited(sgx->dev, "microkernel: a list of %u ops does not compile (%d)\n",
+						    m.n, err);
+				return err;
+			}
+		}
+
+		idx = sgx->mk_end % SGX_MK_JOBS_MAX;
+		mk_fill_slot(sgx->mk.region + SGX_MK_SLOTS + idx * SGX_MK_DATA_WORDS * 4,
+			     m.ops, s);
+		((u32 *)(sgx->mk.region + SGX_MK_JOBS))[idx] = s->entry;
+		sgx->mk_slot_shape[idx] = s;
+		if (vm != sgx->current_vm) {
+			psp2sgx_vm_put(sgx->current_vm);
+			sgx->current_vm = psp2sgx_vm_get(vm);
+		}
+		sgx->current_tlb_gen = tlb_gen;
+
+		spin_lock_irqsave(&sgx->fence_lock, flags);
+		if (fence) {
+			dma_fence_init(fence, &psp2sgx_fence_ops, &sgx->fence_lock,
+				       sgx->fence_context, ++sgx->emit_seqno);
+			job->seqno = lower_32_bits(sgx->emit_seqno);
+			dma_fence_put(job->done);
+			job->done = dma_fence_get(fence);
+		}
+		job->mk_count = ++sgx->mk_end;
+		job->started = ktime_get();
+		first = list_empty(&sgx->mk_jobs);
+		list_add_tail(&job->mk_link, &sgx->mk_jobs);
+		if (first)
+			mk_arm(sgx);
+		wmb();
+		WRITE_ONCE(st[SGX_MK_END], sgx->mk_end);
+		mk_kick_locked(sgx, true);
+		spin_unlock_irqrestore(&sgx->fence_lock, flags);
+		if (load)
+			sgx->pb.loaded = true;
+		return 0;
 	}
-	job->mk_count = ++sgx->mk_end;
-	job->started = ktime_get();
-	first = list_empty(&sgx->mk_jobs);
-	list_add_tail(&job->mk_link, &sgx->mk_jobs);
-	if (first)
-		mk_arm(sgx);
-	wmb();
-	WRITE_ONCE(st[SGX_MK_END], sgx->mk_end);
-	mk_kick_locked(sgx);
-	spin_unlock_irqrestore(&sgx->fence_lock, flags);
-	if (load)
-		sgx->pb.loaded = true;
-	return 0;
 }
 
 static struct dma_fence *mk_run_job(struct psp2sgx_job *job, struct dma_fence *fence)
@@ -1610,6 +1974,7 @@ static int mk_reset(struct psp2sgx_device *sgx)
 	if (!err) {
 		psp2sgx_mk_reset_state(sgx);
 		sgx->mk_end = 0;
+		sgx->mk_end3 = 0;
 		psp2sgx_vm_put(sgx->current_vm);
 		sgx->current_vm = NULL;
 		sgx->current_tlb_gen = 0;
@@ -1798,6 +2163,8 @@ static void psp2sgx_job_free(struct psp2sgx_job *job)
 	psp2sgx_job_put_bos(job);
 	dma_fence_put(job->done);
 	kfree(job->mk_ops);
+	kfree(job->mk_ta_ops);
+	kfree(job->mk_3d_ops);
 	psp2sgx_vm_put(job->vm);
 	put_pid(job->pid);
 	kmem_cache_free(psp2sgx_job_cache, job);
@@ -2080,6 +2447,8 @@ int psp2sgx_ioctl_submit(struct drm_device *drm, void *data,
 	err = build_steps(job, args, cmds);
 	if (!err)
 		err = mk_body(job);
+	if (!err)
+		err = mk_body_split(job);
 	job->steps = NULL;		/* the device's, until the next submit */
 	mutex_unlock(&sgx->build_lock);
 	kfree(cmds);

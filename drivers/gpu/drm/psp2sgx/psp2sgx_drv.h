@@ -130,7 +130,8 @@ struct psp2sgx_device {
 	struct psp2sgx_mk mk;
 	/* the published jobs and the compiled lists (hw_lock) */
 	bool mk_dead;			/* no reset brought the GPU back: every later job fails */
-	u32 mk_end;			/* jobs published */
+	u32 mk_end;			/* TA-stream / total jobs published */
+	u32 mk_end3;			/* 3D-stream entries published */
 	struct list_head mk_jobs;	/* published, not signalled: fence_lock */
 	u32 mk_late_kicks;		/* runs kicked for a job a run found after BUSY 0 */
 	DECLARE_HASHTABLE(mk_shapes, 8);
@@ -146,6 +147,7 @@ struct psp2sgx_device {
 	struct psp2sgx_step *build_steps;
 	struct psp2sgx_mk_op *build_ops;
 	struct psp2sgx_mk_shape *mk_slot_shape[SGX_MK_JOBS_MAX];	/* diagnostics */
+	struct psp2sgx_mk_shape *mk_slot_shape3[SGX_MK_JOBS_MAX];	/* diagnostics */
 
 	struct drm_gpu_scheduler sched;
 	u64 fence_context;

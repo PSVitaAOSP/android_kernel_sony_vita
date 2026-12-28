@@ -143,6 +143,10 @@ ifeq ($(CONFIG_THUMB2_KERNEL),y)
 CFLAGS_ISA	:=-Wa,-mimplicit-it=always $(AFLAGS_NOWARN)
 AFLAGS_ISA	:=$(CFLAGS_ISA) -Wa$(comma)-mthumb
 CFLAGS_ISA	+=-mthumb
+ifdef CONFIG_LTO_CLANG
+# LTO assembles inline asm at link time, so -Wa,-mimplicit-it=always is not seen there.
+KBUILD_LDFLAGS	+= -mllvm -arm-implicit-it=always
+endif
 else
 CFLAGS_ISA	:=$(call cc-option,-marm,) $(AFLAGS_NOWARN)
 AFLAGS_ISA	:=$(CFLAGS_ISA)

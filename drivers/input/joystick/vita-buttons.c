@@ -126,7 +126,7 @@ static void vita_syscon_buttons_poll(struct input_dev *input)
 			pad->slow = false;
 		}
 	} else if (!pad->slow && ++pad->idle_polls >= 125) {
-		input_set_poll_interval(input, 80);
+		input_set_poll_interval(input, 120);
 		pad->slow = true;
 	}
 }

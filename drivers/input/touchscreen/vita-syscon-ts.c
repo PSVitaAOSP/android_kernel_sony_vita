@@ -464,7 +464,7 @@ static void vita_syscon_ts_poll(struct input_dev *input_dev)
 			input_set_poll_interval(input_dev, 16);
 		ts->front_idle = 0;
 	} else if (ts->front_idle < 30 && ++ts->front_idle == 30) {
-		input_set_poll_interval(input_dev, 80);
+		input_set_poll_interval(input_dev, 100);
 	}
 
 	vita_syscon_ts_report(input_dev, fingers, count,
@@ -487,7 +487,7 @@ static void vita_syscon_ts_rear_poll(struct input_dev *input_dev)
 			input_set_poll_interval(input_dev, 16);
 		ts->rear_idle = 0;
 	} else if (ts->rear_idle < 30 && ++ts->rear_idle == 30) {
-		input_set_poll_interval(input_dev, 160);
+		input_set_poll_interval(input_dev, 300);
 	}
 
 	vita_syscon_ts_report(input_dev, fingers, count,

@@ -203,4 +203,12 @@ source "drivers/phy/tegra/Kconfig"
 source "drivers/phy/ti/Kconfig"
 source "drivers/phy/xilinx/Kconfig"
 
+config PHY_VITA_USB
+	tristate "PlayStation Vita USB Host PHY driver"
+	depends on ARCH_VITA || COMPILE_TEST
+	select GENERIC_PHY
+	help
+	  Support for the PlayStation Vita USB host PHY controller (buses 0-2),
+	  used with generic-ehci and generic-ohci.
+
 endmenu

@@ -38,6 +38,8 @@
 #define BASECLK_ARM_SEL		0x00
 #define BASECLK_ARM_DIV		0x04
 #define BASECLK_GPU		0x10	/* core selector in 31:16, MP fabric in 15:0 */
+#define BASECLK_CEC		0x1d0	/* HDMI CEC clock enable (SceHdmi 26B51075) */
+#define VITA_CEC_RATE_HZ	6750000UL /* matches ADV7533 CEC divider = 8 (9 * 750 kHz) */
 #define ARM_SEL_MASK		0xf
 #define ARM_DIV_MAX		8
 
@@ -293,6 +295,49 @@ static const struct clk_ops vita_gpu_clk_ops = {
 	.set_rate = vita_gpu_set_rate,
 };
 
+struct vita_cec_clk {
+	struct clk_hw hw;
+	void __iomem *base;
+};
+
+#define to_vita_cec_clk(_hw) container_of(_hw, struct vita_cec_clk, hw)
+
+static int vita_cec_enable(struct clk_hw *hw)
+{
+	struct vita_cec_clk *cec = to_vita_cec_clk(hw);
+
+	writel(1, cec->base + BASECLK_CEC);
+	readl(cec->base + BASECLK_CEC);
+	return 0;
+}
+
+static void vita_cec_disable(struct clk_hw *hw)
+{
+	struct vita_cec_clk *cec = to_vita_cec_clk(hw);
+
+	writel(0, cec->base + BASECLK_CEC);
+}
+
+static int vita_cec_is_enabled(struct clk_hw *hw)
+{
+	struct vita_cec_clk *cec = to_vita_cec_clk(hw);
+
+	return (readl(cec->base + BASECLK_CEC) & 1) != 0;
+}
+
+static unsigned long vita_cec_recalc_rate(struct clk_hw *hw,
+					  unsigned long parent_rate)
+{
+	return VITA_CEC_RATE_HZ;
+}
+
+static const struct clk_ops vita_cec_clk_ops = {
+	.enable = vita_cec_enable,
+	.disable = vita_cec_disable,
+	.is_enabled = vita_cec_is_enabled,
+	.recalc_rate = vita_cec_recalc_rate,
+};
+
 /*
  * A CLK_OF_DECLARE provider: the Cortex-A9 private timers count PERIPHCLK,
  * the ARM clock divided by two, and need its rate at time_init().
@@ -311,15 +356,21 @@ static void __init vita_baseclk_init(struct device_node *np)
 		.ops = &vita_gpu_clk_ops,
 		.flags = CLK_GET_RATE_NOCACHE,
 	};
+	struct clk_init_data cec_init = {
+		.name = "cecclk",
+		.ops = &vita_cec_clk_ops,
+	};
 	struct clk_hw_onecell_data *data;
 	struct vita_arm_clk *arm;
 	struct vita_gpu_clk *gpu;
+	struct vita_cec_clk *cec;
 	int ret;
 
-	data = kzalloc_flex(*data, hws, VITA_CLK_GPU + 1);
+	data = kzalloc_flex(*data, hws, VITA_CLK_CEC + 1);
 	arm = kzalloc_obj(*arm);
 	gpu = kzalloc_obj(*gpu);
-	if (!data || !arm || !gpu)
+	cec = kzalloc_obj(*cec);
+	if (!data || !arm || !gpu || !cec)
 		goto err_free;
 
 	arm->base = of_iomap(np, 0);
@@ -344,12 +395,24 @@ static void __init vita_baseclk_init(struct device_node *np)
 		goto err_unmap;
 	}
 
-	data->num = VITA_CLK_GPU + 1;
+	cec->base = arm->base;
+	cec->hw.init = &cec_init;
+	ret = of_clk_hw_register(np, &cec->hw);
+	if (ret) {
+		pr_err("%pOF: cannot register the CEC clock: %d\n", np, ret);
+		clk_hw_unregister(&gpu->hw);
+		clk_hw_unregister(&arm->hw);
+		goto err_unmap;
+	}
+
+	data->num = VITA_CLK_CEC + 1;
 	data->hws[VITA_CLK_ARM] = &arm->hw;
 	data->hws[VITA_CLK_GPU] = &gpu->hw;
+	data->hws[VITA_CLK_CEC] = &cec->hw;
 	ret = of_clk_add_hw_provider(np, of_clk_hw_onecell_get, data);
 	if (ret) {
 		pr_err("%pOF: cannot add the clock provider: %d\n", np, ret);
+		clk_hw_unregister(&cec->hw);
 		clk_hw_unregister(&gpu->hw);
 		clk_hw_unregister(&arm->hw);
 		goto err_unmap;
@@ -359,6 +422,7 @@ static void __init vita_baseclk_init(struct device_node *np)
 err_unmap:
 	iounmap(arm->base);
 err_free:
+	kfree(cec);
 	kfree(gpu);
 	kfree(arm);
 	kfree(data);

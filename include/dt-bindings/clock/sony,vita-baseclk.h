@@ -8,5 +8,6 @@
 
 #define VITA_CLK_ARM		0
 #define VITA_CLK_GPU		1
+#define VITA_CLK_CEC		2
 
 #endif /* _DT_BINDINGS_CLOCK_SONY_VITA_BASECLK_H */

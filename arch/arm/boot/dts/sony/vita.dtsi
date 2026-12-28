@@ -53,8 +53,7 @@
 
 	/*
 	 * Android's first-stage mount: system is the root file system
-	 * (root=PARTLABEL=system), vendor is mounted from here before SELinux
-	 * loads its policy.
+	 * (root=PARTLABEL=system) and /vendor is folded into /system/vendor.
 	 */
 	firmware {
 		android {
@@ -62,14 +61,6 @@
 
 			fstab {
 				compatible = "android,fstab";
-
-				vendor {
-					compatible = "android,vendor";
-					dev = "/dev/block/platform/disks/by-name/vendor";
-					type = "f2fs";
-					mnt_flags = "ro,norecovery,noatime,nodiratime";
-					fsmgr_flags = "wait";
-				};
 			};
 		};
 	};

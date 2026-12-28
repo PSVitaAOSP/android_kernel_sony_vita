@@ -1287,9 +1287,20 @@ static void vita_head_enable(struct vita_display *vd)
 	perv_rmw(vd, vd->reset + PERV_IFTU, 1, 0);
 	writel(0, vd->misc + MISC_DSI0);
 	vita_dsi_enable_head(vd);
-	vita_iftu_enable_plane(vd, PLANE_A);
-	vita_iftu_enable_plane(vd, PLANE_B);
-	vita_iftu_merge(vd);
+	vita_iftu_plane_regs(vd->iftu[PLANE_A], oled_csc1, oled_csc2, 0xff, OLED_WIDTH,
+			     OLED_HEIGHT);
+	writel(0, vd->iftuc + IFTUC_SELECT(PLANE_A));
+	writel(0, vd->iftuc + IFTUC_CONTROL);
+	writel(1, vd->iftuc + IFTUC_START);
+	vita_iftu_plane_regs(vd->iftu[PLANE_B], oled_csc1, oled_csc2, 0x100, OLED_WIDTH,
+			     OLED_HEIGHT);
+	writel(2, vd->iftuc + IFTUC_MERGE);
+	writel(0, vd->iftuc + IFTUC_SELECT(PLANE_B));
+	writel(BIT(0), vd->iftuc + IFTUC_CONTROL);
+	writel(1, vd->iftuc + IFTUC_START);
+	readl(vd->iftuc + IFTUC_START);
+	vd->last_bank[PLANE_A] = 0;
+	vd->last_bank[PLANE_B] = 0;
 
 	mutex_lock(&vd->panel_lock);
 	vita_oled_spi_setup(vd);

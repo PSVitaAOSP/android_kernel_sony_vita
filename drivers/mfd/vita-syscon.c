@@ -23,10 +23,6 @@ static unsigned long busy_max_attempts;
 module_param(busy_max_attempts, ulong, 0444);
 MODULE_PARM_DESC(busy_max_attempts, "Max consecutive busy retries on a single command");
 
-static bool tx_idle_low;
-module_param(tx_idle_low, bool, 0644);
-MODULE_PARM_DESC(tx_idle_low, "Drive SYSCON_OUT (GPIO0 port 3) low while idle as SceSyscon does");
-
 static const struct mfd_cell vita_syscon_devs[] = {
 	{
 		.name = "vita-syscon-ts",
@@ -108,7 +104,7 @@ static int vita_syscon_transfer(struct vita_syscon *syscon, u8 *tx, void *rx, in
 		spi_message_add_tail(&tx_xfer, &msg);
 		ret = spi_sync_locked(spi, &msg);
 		if (ret < 0) {
-			syscon_set_tx_gpio(syscon, tx_idle_low);
+			syscon_set_tx_gpio(syscon, false);
 			goto out;
 		}
 
@@ -118,8 +114,6 @@ static int vita_syscon_transfer(struct vita_syscon *syscon, u8 *tx, void *rx, in
 		timeout = wait_for_completion_timeout(&syscon->rx_irq,
 						      msecs_to_jiffies(250));
 		if (!timeout) {
-			if (tx_idle_low)
-				syscon_set_tx_gpio(syscon, true);
 			dev_warn(&spi->dev, "%s: RX IRQ timeout", dev_name(&spi->dev));
 			ret = -ETIMEDOUT;
 			goto out;
@@ -129,8 +123,6 @@ static int vita_syscon_transfer(struct vita_syscon *syscon, u8 *tx, void *rx, in
 		spi_message_init(&msg);
 		spi_message_add_tail(&rx_xfer, &msg);
 		ret = spi_sync_locked(spi, &msg);
-		if (tx_idle_low)
-			syscon_set_tx_gpio(syscon, true);
 		if (ret < 0)
 			goto out;
 		res = ((u8 *)rx)[SYSCON_RX_RESULT];
@@ -148,10 +140,14 @@ static int vita_syscon_transfer(struct vita_syscon *syscon, u8 *tx, void *rx, in
 				ret = -EBUSY;
 				goto out;
 			}
-			if (attempt <= 2)
-				usleep_range(500, 1000);
-			else
+			if (attempt <= 2) {
+				if (cmd == 0x088e)
+					usleep_range(1000, 1500);
+				else
+					usleep_range(500, 1000);
+			} else {
 				usleep_range(1000, 2000);
+			}
 		}
 	} while (res == 0x80 || res == 0x81);
 

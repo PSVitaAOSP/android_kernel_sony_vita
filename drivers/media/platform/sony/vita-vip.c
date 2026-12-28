@@ -1428,8 +1428,17 @@ static int vip_dec_scan(struct vip_ctx *ctx, const u8 *p, u32 n, bool *slice, bo
 			continue;
 		}
 		start = i + 3;
-		for (end = start; end + 3 <= n && (p[end] || p[end + 1] || p[end + 2] > 1); end++)
-			;
+		end = start;
+		while (end + 3 <= n) {
+			if (p[end + 2] > 1)
+				end += 3;
+			else if (p[end + 1])
+				end += 2;
+			else if (p[end])
+				end += 1;
+			else
+				break;
+		}
 		if (end + 3 > n)
 			end = n;
 		i = end;

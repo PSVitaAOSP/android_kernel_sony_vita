@@ -587,6 +587,11 @@ static void icm_build_synth_calib(struct vita_motion *vm)
 	vm->calib_len[1] = CALIB_HEADER + 2 * CALIB_RECORD;
 }
 
+static void vita_motion_put_adap(void *data)
+{
+	i2c_put_adapter(data);
+}
+
 static int icm_probe_hw(struct vita_motion *vm)
 {
 	u8 who = 0, wia[2] = {};
@@ -629,6 +634,9 @@ static int icm_probe_hw(struct vita_motion *vm)
 	/* Optional I2C1 AK09911 compass (GPIO0 pin 28 reset pulse if available) */
 	vm->ak_adap = i2c_get_adapter(1);
 	if (vm->ak_adap) {
+		ret = devm_add_action_or_reset(vm->dev, vita_motion_put_adap, vm->ak_adap);
+		if (ret)
+			return ret;
 		if (vm->status) {
 			gpiod_direction_output(vm->status, 0);
 			udelay(10);

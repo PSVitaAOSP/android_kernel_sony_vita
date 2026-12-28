@@ -22,8 +22,12 @@
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
+#include <linux/soc/sony/vita-usb.h>
 #include <linux/spi/spi.h>
 #include <linux/spinlock.h>
+
+DEFINE_SPINLOCK(vita_usb_perv_lock);
+EXPORT_SYMBOL_GPL(vita_usb_perv_lock);
 
 #define VITA_USB_BUSES		3
 
@@ -103,7 +107,7 @@ static int vita_usb_phy_hw_on(struct vita_usb_phy_ctrl *c, unsigned int b)
 			gpiod_set_value_cansleep(c->bus2_en, 1);
 	}
 
-	spin_lock_irqsave(&c->lock, flags);
+	spin_lock_irqsave(&vita_usb_perv_lock, flags);
 	writel(readl(c->rst + PERV_USB_CTL(b)) | USB_BIT_PHY, c->rst + PERV_USB_CTL(b));
 	writel(readl(c->misc + PERV_MISC_USB_PWR) & ~(3u << (b * 2)),
 	       c->misc + PERV_MISC_USB_PWR);
@@ -113,7 +117,7 @@ static int vita_usb_phy_hw_on(struct vita_usb_phy_ctrl *c, unsigned int b)
 	writel(readl(c->gate + PERV_USB_CTL(b)) | USB_MASK_HOST, c->gate + PERV_USB_CTL(b));
 	writel(readl(c->rst + PERV_USB_CTL(b)) & ~USB_MASK_HOST, c->rst + PERV_USB_CTL(b));
 	readl(c->rst + PERV_USB_CTL(b));
-	spin_unlock_irqrestore(&c->lock, flags);
+	spin_unlock_irqrestore(&vita_usb_perv_lock, flags);
 
 	ret = readl_poll_timeout(c->p2 + PERV2_PHY_READY, v, v & BIT(b), 1000, 200000);
 	if (ret) {
@@ -138,10 +142,10 @@ static void vita_usb_phy_hw_off(struct vita_usb_phy_ctrl *c, unsigned int b)
 	if (b == 2 && c->bus2_en)
 		gpiod_set_value_cansleep(c->bus2_en, 0);
 	vita_usb_vbus(c, b, false);
-	spin_lock_irqsave(&c->lock, flags);
+	spin_lock_irqsave(&vita_usb_perv_lock, flags);
 	writel(readl(c->rst + PERV_USB_CTL(b)) | USB_MASK_HOST, c->rst + PERV_USB_CTL(b));
 	writel(readl(c->gate + PERV_USB_CTL(b)) & ~USB_MASK_HOST, c->gate + PERV_USB_CTL(b));
-	spin_unlock_irqrestore(&c->lock, flags);
+	spin_unlock_irqrestore(&vita_usb_perv_lock, flags);
 }
 
 static int vita_usb_phy_power_on(struct phy *phy)

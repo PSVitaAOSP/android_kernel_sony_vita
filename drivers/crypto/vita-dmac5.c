@@ -200,6 +200,7 @@ static int dmac5_exec_tag(struct vita_dmac5 *d, u32 src_pa, u32 dst_pa,
 		readl_poll_timeout_atomic(d->regs + DMAC5_STAT, stat,
 					  !(stat & DMAC5_STAT_BUSY), 1, 5000);
 		writel(3, d->regs + DMAC5_INTR_STATUS);
+		synchronize_irq(d->irq);
 		return -ETIMEDOUT;
 	}
 

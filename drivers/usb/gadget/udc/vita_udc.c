@@ -283,17 +283,17 @@ static inline void dma_write(struct vita_udc_ep *ep, u32 reg, u32 val)
 	writel(val, ep->udc->regs + DMA_BLOCK(ep->num) + reg);
 }
 
+#include <linux/soc/sony/vita-usb.h>
 /* Misc+0x17C and Pervasive2 +0xF58 hold fields of both buses. */
-static DEFINE_SPINLOCK(vita_udc_perv_lock);
 
 static void perv_update(void __iomem *reg, u32 clear, u32 set)
 {
 	unsigned long flags;
 
-	spin_lock_irqsave(&vita_udc_perv_lock, flags);
+	spin_lock_irqsave(&vita_usb_perv_lock, flags);
 	writel((readl(reg) & ~clear) | set, reg);
 	dsb(sy);
-	spin_unlock_irqrestore(&vita_udc_perv_lock, flags);
+	spin_unlock_irqrestore(&vita_usb_perv_lock, flags);
 }
 
 static void udc_int_ack(struct vita_udc *udc, u32 bits)

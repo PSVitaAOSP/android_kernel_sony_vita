@@ -12,6 +12,7 @@
  *     0x08C5 (bus 2 PS TV / Dolce)
  */
 #include <linux/delay.h>
+#include <linux/gpio/consumer.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/mfd/vita-syscon.h>
@@ -55,6 +56,7 @@ struct vita_usb_phy_ctrl {
 	void __iomem *gate;
 	void __iomem *p2;
 	struct vita_syscon *syscon;
+	struct gpio_desc *bus2_en;
 	spinlock_t lock;
 	struct vita_usb_phy_port ports[VITA_USB_BUSES];
 };
@@ -96,6 +98,12 @@ static int vita_usb_phy_power_on(struct phy *phy)
 	u32 v;
 	int ret;
 
+	if (b == 2) {
+		vita_usb_vbus(c, b, true);
+		if (c->bus2_en)
+			gpiod_set_value_cansleep(c->bus2_en, 1);
+	}
+
 	spin_lock_irqsave(&c->lock, flags);
 	writel(readl(c->rst + PERV_USB_CTL(b)) | USB_BIT_PHY, c->rst + PERV_USB_CTL(b));
 	writel(readl(c->misc + PERV_MISC_USB_PWR) & ~(3u << (b * 2)),
@@ -110,10 +118,16 @@ static int vita_usb_phy_power_on(struct phy *phy)
 
 	ret = readl_poll_timeout(c->p2 + PERV2_PHY_READY, v, v & BIT(b), 1000, 200000);
 	if (ret) {
+		if (b == 2) {
+			if (c->bus2_en)
+				gpiod_set_value_cansleep(c->bus2_en, 0);
+			vita_usb_vbus(c, b, false);
+		}
 		dev_err(c->dev, "USB%u host PHY ready timeout (p2=%#x)\n", b, v);
 		return ret;
 	}
-	vita_usb_vbus(c, b, true);
+	if (b != 2)
+		vita_usb_vbus(c, b, true);
 	dev_info(c->dev, "USB%u host PHY up\n", b);
 	return 0;
 }
@@ -125,6 +139,8 @@ static int vita_usb_phy_power_off(struct phy *phy)
 	unsigned int b = p->bus;
 	unsigned long flags;
 
+	if (b == 2 && c->bus2_en)
+		gpiod_set_value_cansleep(c->bus2_en, 0);
 	vita_usb_vbus(c, b, false);
 	spin_lock_irqsave(&c->lock, flags);
 	writel(readl(c->rst + PERV_USB_CTL(b)) | USB_MASK_HOST, c->rst + PERV_USB_CTL(b));
@@ -188,6 +204,10 @@ static int vita_usb_phy_probe(struct platform_device *pdev)
 		if (!c->syscon)
 			return -EPROBE_DEFER;
 	}
+
+	c->bus2_en = devm_gpiod_get_optional(dev, "bus2-enable", GPIOD_OUT_LOW);
+	if (IS_ERR(c->bus2_en))
+		return PTR_ERR(c->bus2_en);
 
 	for (i = 0; i < VITA_USB_BUSES; i++) {
 		c->ports[i].ctrl = c;

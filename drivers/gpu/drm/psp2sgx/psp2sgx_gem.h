@@ -78,6 +78,7 @@ void psp2sgx_bo_map_put(struct psp2sgx_bo *bo, struct psp2sgx_vm *vm);
 struct drm_gem_object *psp2sgx_gem_prime_import(struct drm_device *drm,
 						struct dma_buf *dma_buf);
 void psp2sgx_show_fdinfo(struct drm_printer *p, struct drm_file *file);
+ssize_t psp2sgx_memtrack_show(struct device *dev, struct device_attribute *attr, char *buf);
 
 int psp2sgx_ioctl_bo_create(struct drm_device *drm, void *data,
 			    struct drm_file *file);

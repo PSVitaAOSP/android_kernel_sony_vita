@@ -94,7 +94,11 @@
 #define CMD_PERF_INIT		0x1f7		/* a word for the firmware: the first request */
 #define CMD_CORES		0x1f9		/* work spread over six cores */
 #define CMD_STOP		0x1fc		/* no reply: the boot word goes to 0x10000 */
+#define CMD_JPEG_DECODE		0x1c0		/* SceAvcodec sceJpegDecodeMJpegYCbCr */
+#define CMD_JPEG_ENCODE		0x1c5		/* SceAvcodec ksceJpegEncoderEncode */
 #define MEM_LOCAL		1		/* the image's heap 0x1000, 2 MiB at 0x40a00000 */
+#define VNZ_JPEG_MAX_IN		(2u << 20)
+#define VNZ_JPEG_MAX_OUT	(8u << 20)
 
 /* a decoder's block (SceAvcodec 0x810035ec) */
 #define BLK_HANDLE		0		/* the codec << 16 | the stream's index */
@@ -572,6 +576,173 @@ out:
 	return ret;
 }
 
+/* Venezia hardware JPEG decode (cmd 0x1c0: avcodec.c:11097-11109) */
+static long vnz_jpeg_decode_ioctl(struct vnz_dec *dec, void __user *arg)
+{
+	struct vita_venezia *vnz = dec->vnz;
+	struct vita_vnz_jpeg_decode req;
+	void *in_va = NULL, *out_va = NULL;
+	dma_addr_t in_pa, out_pa;
+	u32 blk[10] = {};
+	u32 result = 0;
+	u32 in_alloc, out_alloc;
+	int ret;
+
+	if (copy_from_user(&req, arg, sizeof(req)))
+		return -EFAULT;
+	if (!req.in_size || req.in_size > VNZ_JPEG_MAX_IN ||
+	    !req.out_size || req.out_size > VNZ_JPEG_MAX_OUT)
+		return -EINVAL;
+	if (req.downscale != 1 && req.downscale != 2 &&
+	    req.downscale != 4 && req.downscale != 8)
+		req.downscale = 1;
+	if (!req.decode_mode)
+		req.decode_mode = 1;
+
+	in_alloc = ALIGN(req.in_size, 256);
+	out_alloc = ALIGN(req.out_size, 256);
+	in_va = dma_alloc_coherent(vnz->dev, in_alloc, &in_pa, GFP_KERNEL);
+	out_va = dma_alloc_coherent(vnz->dev, out_alloc, &out_pa, GFP_KERNEL);
+	if (!in_va || !out_va) {
+		ret = -ENOMEM;
+		goto err_free;
+	}
+	if (copy_from_user(in_va, u64_to_user_ptr(req.in_buf), req.in_size)) {
+		ret = -EFAULT;
+		goto err_free;
+	}
+
+	mutex_lock(&vnz->lock);
+	if (!vnz->on) {
+		ret = vnz_start(vnz);
+		if (ret)
+			goto err_unlock;
+	}
+
+	blk[0] = 0;
+	blk[1] = (u32)in_pa;
+	blk[2] = req.in_size;
+	blk[3] = (u32)out_pa;
+	blk[4] = req.out_size;
+	blk[5] = req.decode_mode;
+	blk[6] = req.downscale;
+	memcpy_toio(vnz->spram + SPRAM_BLOCK, blk, sizeof(blk));
+	wmb();
+
+	ret = vnz_call(vnz, CMD_JPEG_DECODE, vnz->perf, SPRAM_PA + SPRAM_BLOCK, 0, 0, &result);
+	if (!ret) {
+		memcpy_fromio(blk, vnz->spram + SPRAM_BLOCK, sizeof(blk));
+		if ((s32)result < 0) {
+			dev_dbg(vnz->dev, "jpeg decode failed: %#x\n", result);
+			ret = -EIO;
+		}
+	}
+err_unlock:
+	mutex_unlock(&vnz->lock);
+	if (ret)
+		goto err_free;
+
+	if (copy_to_user(u64_to_user_ptr(req.out_buf), out_va, req.out_size)) {
+		ret = -EFAULT;
+		goto err_free;
+	}
+	req.width = (result >> 16) & 0xffff;
+	req.height = result & 0xffff;
+	req.sampling = blk[7];
+	ret = copy_to_user(arg, &req, sizeof(req)) ? -EFAULT : 0;
+
+err_free:
+	if (out_va)
+		dma_free_coherent(vnz->dev, out_alloc, out_va, out_pa);
+	if (in_va)
+		dma_free_coherent(vnz->dev, in_alloc, in_va, in_pa);
+	return ret;
+}
+
+/* Venezia hardware JPEG encode (cmd 0x1c5: avcodec.c:12524-12536, 12783-12841) */
+static long vnz_jpeg_encode_ioctl(struct vnz_dec *dec, void __user *arg)
+{
+	struct vita_venezia *vnz = dec->vnz;
+	struct vita_vnz_jpeg_encode req;
+	void *in_va = NULL, *out_va = NULL;
+	dma_addr_t in_pa, out_pa;
+	u8 ctx[0x180] = {};
+	u32 result = 0;
+	u32 in_alloc, out_cap;
+	int ret;
+
+	if (copy_from_user(&req, arg, sizeof(req)))
+		return -EFAULT;
+	if ((req.pixel_format != VITA_VNZ_JPEG_FMT_YUV420 &&
+	     req.pixel_format != VITA_VNZ_JPEG_FMT_YUV422) ||
+	    !req.frame_w || !req.frame_h || (req.frame_w & 0xf) ||
+	    (req.frame_h & (req.pixel_format == VITA_VNZ_JPEG_FMT_YUV420 ? 0xf : 0x7)) ||
+	    req.valid_w > req.frame_w || req.valid_h > req.frame_h ||
+	    !req.in_size || req.in_size > VNZ_JPEG_MAX_OUT ||
+	    req.out_size < 256 || req.out_size > VNZ_JPEG_MAX_IN)
+		return -EINVAL;
+
+	in_alloc = ALIGN(req.in_size, 256);
+	out_cap = round_down(req.out_size, 256);
+	in_va = dma_alloc_coherent(vnz->dev, in_alloc, &in_pa, GFP_KERNEL);
+	out_va = dma_alloc_coherent(vnz->dev, out_cap, &out_pa, GFP_KERNEL);
+	if (!in_va || !out_va) {
+		ret = -ENOMEM;
+		goto err_free;
+	}
+	if (copy_from_user(in_va, u64_to_user_ptr(req.in_buf), req.in_size)) {
+		ret = -EFAULT;
+		goto err_free;
+	}
+
+	/* Populate 0x180-byte SceJpegEncoderContext per ksceJpegEncoderInit */
+	*(u32 *)(ctx + 0x00) = (u32)out_pa;
+	*(u32 *)(ctx + 0x04) = (u32)out_pa + out_cap;
+	ctx[0x0d] = req.compression ? req.compression : 0x40;
+	*(u16 *)(ctx + 0x14) = req.valid_w ? req.valid_w : req.frame_w;
+	*(u16 *)(ctx + 0x16) = req.valid_h ? req.valid_h : req.frame_h;
+	*(u16 *)(ctx + 0x18) = req.frame_w;
+	*(u16 *)(ctx + 0x1a) = req.frame_h;
+	ctx[0x1c] = req.pixel_format;
+	ctx[0x1d] = req.header_mode ? 1 : 0;
+	ctx[0x1f] = 0;
+
+	mutex_lock(&vnz->lock);
+	if (!vnz->on) {
+		ret = vnz_start(vnz);
+		if (ret)
+			goto err_unlock;
+	}
+
+	memcpy_toio(vnz->spram + SPRAM_BLOCK, ctx, sizeof(ctx));
+	wmb();
+
+	ret = vnz_call(vnz, CMD_JPEG_ENCODE, vnz->perf, SPRAM_PA + SPRAM_BLOCK,
+		       (u32)in_pa, req.in_size, &result);
+	if (!ret && ((s32)result <= 0 || result > out_cap)) {
+		dev_dbg(vnz->dev, "jpeg encode failed: %#x\n", result);
+		ret = -EIO;
+	}
+err_unlock:
+	mutex_unlock(&vnz->lock);
+	if (ret)
+		goto err_free;
+
+	if (copy_to_user(u64_to_user_ptr(req.out_buf), out_va, result)) {
+		ret = -EFAULT;
+		goto err_free;
+	}
+	req.out_size = result;
+	ret = copy_to_user(arg, &req, sizeof(req)) ? -EFAULT : 0;
+
+err_free:
+	if (out_va)
+		dma_free_coherent(vnz->dev, out_cap, out_va, out_pa);
+	if (in_va)
+		dma_free_coherent(vnz->dev, in_alloc, in_va, in_pa);
+	return ret;
+}
+
 static long vnz_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct vnz_dec *dec = file->private_data;
@@ -581,6 +752,10 @@ static long vnz_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return vnz_open_ioctl(dec, (void __user *)arg);
 	case VITA_VNZ_IOC_DECODE:
 		return vnz_decode_ioctl(dec, (void __user *)arg);
+	case VITA_VNZ_IOC_JPEG_DECODE:
+		return vnz_jpeg_decode_ioctl(dec, (void __user *)arg);
+	case VITA_VNZ_IOC_JPEG_ENCODE:
+		return vnz_jpeg_encode_ioctl(dec, (void __user *)arg);
 	}
 	return -ENOTTY;
 }

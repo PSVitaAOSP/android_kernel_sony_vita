@@ -176,6 +176,8 @@ static irqreturn_t psp2sgx_irq_thread(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+static DEVICE_ATTR(memtrack, 0444, psp2sgx_memtrack_show, NULL);
+
 static int psp2sgx_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -265,6 +267,7 @@ static int psp2sgx_probe(struct platform_device *pdev)
 		devm_devfreq_remove_device(dev, sgx->devfreq.devfreq);
 		goto err_sched;
 	}
+	device_create_file(dev, &dev_attr_memtrack);
 	return 0;
 
 err_sched:
@@ -284,6 +287,7 @@ static void psp2sgx_remove(struct platform_device *pdev)
 {
 	struct psp2sgx_device *sgx = platform_get_drvdata(pdev);
 
+	device_remove_file(sgx->dev, &dev_attr_memtrack);
 	drm_dev_unregister(&sgx->drm);
 	/* no more samples of the GPU's registers before its power goes */
 	devm_devfreq_remove_device(sgx->dev, sgx->devfreq.devfreq);

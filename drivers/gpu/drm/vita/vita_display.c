@@ -211,6 +211,7 @@ struct vita_scanout {
 	u32 paddr[3];
 	u32 format;
 	u32 width, height;
+	u32 dst_x, dst_y, dst_w, dst_h;
 	u32 leftover, chroma_align;
 };
 
@@ -786,8 +787,8 @@ static void vita_iftu_flip_bank(void __iomem *p, void __iomem *ctl, int plane, i
 		writel(0, b + 0x6c);
 		writel(step_x, b + BANK_SRC_W);
 		writel(step_y, b + BANK_SRC_H);
-		writel(0, b + 0xc8);
-		writel(0, b + 0xcc);
+		writel(s->dst_x, b + 0xc8);
+		writel(s->dst_y, b + 0xcc);
 		writel(0, b + 0xd0);
 		writel(0, b + 0xd4);
 		writel(0, b + BANK_BLANK);
@@ -817,10 +818,30 @@ static void vita_hdmi_show(struct vita_display *vd, bool on)
 
 static void vita_hdmi_show_b(struct vita_display *vd, bool on)
 {
+	struct vita_scanout scaled;
 	const struct vita_scanout *s = on && vd->scan_b.paddr[0] ? &vd->scan_b : NULL;
-	u32 step_x = s ? vita_iftu_step(s->width, HDMI_WIDTH) : vd->hdmi_step[0];
-	u32 step_y = s ? vita_iftu_step(s->height, HDMI_HEIGHT) : vd->hdmi_step[1];
+	u32 step_x = vd->hdmi_step[0], step_y = vd->hdmi_step[1];
 	u32 merge = s ? vd->hdmi_merge_b : 2;
+
+	if (s) {
+		u32 dw = s->dst_w ? s->dst_w : OLED_WIDTH;
+		u32 dh = s->dst_h ? s->dst_h : OLED_HEIGHT;
+		u32 hdw = max_t(u32, 1, (dw * HDMI_WIDTH + OLED_WIDTH / 2) / OLED_WIDTH);
+		u32 hdh = max_t(u32, 1, (dh * HDMI_HEIGHT + OLED_HEIGHT / 2) / OLED_HEIGHT);
+
+		scaled = *s;
+		scaled.dst_x = (s->dst_x * HDMI_WIDTH) / OLED_WIDTH;
+		scaled.dst_y = (s->dst_y * HDMI_HEIGHT) / OLED_HEIGHT;
+		if (scaled.dst_x + hdw > HDMI_WIDTH)
+			hdw = HDMI_WIDTH - scaled.dst_x;
+		if (scaled.dst_y + hdh > HDMI_HEIGHT)
+			hdh = HDMI_HEIGHT - scaled.dst_y;
+		scaled.dst_w = hdw;
+		scaled.dst_h = hdh;
+		step_x = vita_iftu_step(s->width, hdw);
+		step_y = vita_iftu_step(s->height, hdh);
+		s = &scaled;
+	}
 
 	vita_iftu_set_alpha(vd->hdmi_iftu_b, s ? vd->hdmi_alpha_b : 0x100);
 	writel(merge, vd->hdmi_iftuc + IFTUC_MERGE);
@@ -837,8 +858,10 @@ static void vita_hdmi_show_b(struct vita_display *vd, bool on)
 static void vita_iftu_flip(struct vita_display *vd, int plane, const struct vita_scanout *s)
 {
 	unsigned long flags;
-	u32 step_x = s && s->paddr[0] ? vita_iftu_step(s->width, OLED_WIDTH) : 0x10000;
-	u32 step_y = s && s->paddr[0] ? vita_iftu_step(s->height, OLED_HEIGHT) : 0x10000;
+	u32 dw = s && s->dst_w ? s->dst_w : OLED_WIDTH;
+	u32 dh = s && s->dst_h ? s->dst_h : OLED_HEIGHT;
+	u32 step_x = s && s->paddr[0] ? vita_iftu_step(s->width, dw) : 0x10000;
+	u32 step_y = s && s->paddr[0] ? vita_iftu_step(s->height, dh) : 0x10000;
 
 	spin_lock_irqsave(&vd->iftu_lock, flags);
 	vita_iftu_flip_bank(vd->iftu[plane], vd->iftuc, plane, &vd->last_bank[plane], s,
@@ -871,11 +894,34 @@ static void vita_iftu_flip(struct vita_display *vd, int plane, const struct vita
 static void vita_tv_flip(struct vita_display *vd, const struct vita_scanout *s)
 {
 	unsigned long flags;
-	u32 step_x = s && s->paddr[0] ? vita_iftu_step(s->width, HDMI_WIDTH) : 0x10000;
-	u32 step_y = s && s->paddr[0] ? vita_iftu_step(s->height, HDMI_HEIGHT) : 0x10000;
+	u32 dw = s && s->dst_w ? s->dst_w : HDMI_WIDTH;
+	u32 dh = s && s->dst_h ? s->dst_h : HDMI_HEIGHT;
+	u32 step_x = s && s->paddr[0] ? vita_iftu_step(s->width, dw) : 0x10000;
+	u32 step_y = s && s->paddr[0] ? vita_iftu_step(s->height, dh) : 0x10000;
 
 	spin_lock_irqsave(&vd->hdmi_lock, flags);
 	vita_iftu_flip_bank(vd->hdmi_iftu, vd->hdmi_iftuc, PLANE_A, &vd->hdmi_last_bank, s,
+			    HDMI_WIDTH, HDMI_HEIGHT, step_x, step_y);
+	spin_unlock_irqrestore(&vd->hdmi_lock, flags);
+}
+
+/* The PS TV's overlay plane: IFTU1 plane b with partial rect, scaling, and alpha blend */
+static void vita_tv_flip_b(struct vita_display *vd, const struct vita_scanout *s,
+			   u32 alpha, u32 merge)
+{
+	unsigned long flags;
+	u32 dw = s && s->dst_w ? s->dst_w : HDMI_WIDTH;
+	u32 dh = s && s->dst_h ? s->dst_h : HDMI_HEIGHT;
+	u32 step_x = s && s->paddr[0] ? vita_iftu_step(s->width, dw) : 0x10000;
+	u32 step_y = s && s->paddr[0] ? vita_iftu_step(s->height, dh) : 0x10000;
+
+	spin_lock_irqsave(&vd->hdmi_lock, flags);
+	vd->hdmi_alpha_b = alpha;
+	vd->hdmi_merge_b = merge;
+	vita_iftu_set_alpha(vd->hdmi_iftu_b, alpha);
+	writel(merge, vd->hdmi_iftuc + IFTUC_MERGE);
+	writel(readl(vd->hdmi_iftuc + IFTUC_CONTROL) | BIT(0), vd->hdmi_iftuc + IFTUC_CONTROL);
+	vita_iftu_flip_bank(vd->hdmi_iftu_b, vd->hdmi_iftuc, PLANE_B, &vd->hdmi_last_bank_b, s,
 			    HDMI_WIDTH, HDMI_HEIGHT, step_x, step_y);
 	spin_unlock_irqrestore(&vd->hdmi_lock, flags);
 }
@@ -1677,6 +1723,10 @@ static void vita_plane_scanout(struct drm_plane_state *new, u32 dst_w, u32 dst_h
 	memset(s, 0, sizeof(*s));
 	s->format = vita_iftu_format(fb);
 	s->paddr[0] = drm_fb_dma_get_gem_addr(fb, new, 0);
+	s->dst_x = new->dst.x1;
+	s->dst_y = new->dst.y1;
+	s->dst_w = drm_rect_width(&new->dst) ? drm_rect_width(&new->dst) : dst_w;
+	s->dst_h = drm_rect_height(&new->dst) ? drm_rect_height(&new->dst) : dst_h;
 	if (fb->format->format == DRM_FORMAT_YUV420) {
 		s->paddr[1] = drm_fb_dma_get_gem_addr(fb, new, 1);
 		s->paddr[2] = drm_fb_dma_get_gem_addr(fb, new, 2);
@@ -1685,9 +1735,13 @@ static void vita_plane_scanout(struct drm_plane_state *new, u32 dst_w, u32 dst_h
 		s->leftover = fb->pitches[0] - s->width;
 		s->chroma_align = s->leftover / 2;
 	} else {
-		s->width = dst_w;
-		s->height = dst_h;
-		s->leftover = fb->pitches[0] - dst_w * 4;
+		s->width = new->src_w >> 16;
+		s->height = new->src_h >> 16;
+		if (!s->width)
+			s->width = dst_w;
+		if (!s->height)
+			s->height = dst_h;
+		s->leftover = fb->pitches[0] - s->width * 4;
 	}
 }
 
@@ -1739,10 +1793,42 @@ static const struct drm_plane_helper_funcs vita_plane_helper_funcs = {
 	.atomic_disable = vita_plane_atomic_disable,
 };
 
+/*
+ * Overlay plane (Plane B): supports partial destination rectangles within
+ * (0,0)..(out_w, out_h) and 1/4x..4x hardware scaling via +0xc0/+0xc4/+0xc8/+0xcc.
+ * Pixels outside [dst_x, dst_x+dst_w) x [dst_y, dst_y+dst_h) are transparent.
+ */
+static int vita_overlay_check(struct drm_plane *plane, struct drm_atomic_commit *state,
+			      u32 out_w, u32 out_h)
+{
+	struct drm_plane_state *new = drm_atomic_get_new_plane_state(state, plane);
+	struct drm_crtc_state *crtc_state = NULL;
+	u32 sw, sh, dw, dh;
+	int ret;
+
+	if (new->crtc)
+		crtc_state = drm_atomic_get_new_crtc_state(state, new->crtc);
+	ret = drm_atomic_helper_check_plane_state(new, crtc_state, 0x4000, 0x40000, true, true);
+	if (ret || !new->visible)
+		return ret;
+	if (new->src_x || new->src_y || new->dst.x1 < 0 || new->dst.y1 < 0 ||
+	    new->dst.x2 > (int)out_w || new->dst.y2 > (int)out_h)
+		return -EINVAL;
+	sw = new->src_w >> 16;
+	sh = new->src_h >> 16;
+	dw = drm_rect_width(&new->dst);
+	dh = drm_rect_height(&new->dst);
+	if (!dw || !dh || sw < 16 || sh < 8 || (sw & 15) || (sh & 7))
+		return -EINVAL;
+	if (new->fb->pitches[0] < sw * 4 || new->fb->pitches[0] % 256)
+		return -EINVAL;
+	return 0;
+}
+
 static int vita_overlay_plane_atomic_check(struct drm_plane *plane,
 					   struct drm_atomic_commit *state)
 {
-	return vita_plane_check(plane, state, OLED_WIDTH, OLED_HEIGHT);
+	return vita_overlay_check(plane, state, OLED_WIDTH, OLED_HEIGHT);
 }
 
 static void vita_overlay_plane_set_blend(struct vita_display *vd, u32 alpha, u32 merge)
@@ -2093,6 +2179,58 @@ static const struct drm_plane_helper_funcs vita_tv_plane_helper_funcs = {
 	.atomic_disable = vita_tv_plane_atomic_disable,
 };
 
+static int vita_tv_overlay_atomic_check(struct drm_plane *plane,
+					struct drm_atomic_commit *state)
+{
+	return vita_overlay_check(plane, state, HDMI_WIDTH, HDMI_HEIGHT);
+}
+
+static void vita_tv_overlay_atomic_update(struct drm_plane *plane,
+					  struct drm_atomic_commit *state)
+{
+	struct vita_display *vd = to_vd(plane->dev);
+	struct drm_plane_state *new = drm_atomic_get_new_plane_state(state, plane);
+	struct drm_framebuffer *fb = new->fb;
+	struct vita_scanout s;
+	u32 alpha, merge;
+
+	if (!new->visible || !fb) {
+		vita_tv_flip_b(vd, NULL, 0x100, 2);
+		return;
+	}
+	if (new->pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE) {
+		alpha = 0xff;
+		merge = 2;
+	} else if (new->pixel_blend_mode == DRM_MODE_BLEND_COVERAGE) {
+		alpha = 0x100;
+		merge = 0;
+	} else {
+		alpha = 0x100;
+		merge = 2;
+	}
+	vita_plane_scanout(new, HDMI_WIDTH, HDMI_HEIGHT, &s);
+	vita_tv_flip_b(vd, &s, alpha, merge);
+}
+
+static void vita_tv_overlay_atomic_disable(struct drm_plane *plane,
+					   struct drm_atomic_commit *state)
+{
+	struct drm_plane_state *old = drm_atomic_get_old_plane_state(state, plane);
+	struct drm_crtc_state *crtc_state;
+
+	if (!old->crtc)
+		return;
+	crtc_state = drm_atomic_get_new_crtc_state(state, old->crtc);
+	if (crtc_state && crtc_state->active)
+		vita_tv_flip_b(to_vd(plane->dev), NULL, 0x100, 2);
+}
+
+static const struct drm_plane_helper_funcs vita_tv_overlay_helper_funcs = {
+	.atomic_check = vita_tv_overlay_atomic_check,
+	.atomic_update = vita_tv_overlay_atomic_update,
+	.atomic_disable = vita_tv_overlay_atomic_disable,
+};
+
 static void vita_tv_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
 {
 	struct vita_display *vd = to_vd(crtc->dev);
@@ -2285,6 +2423,19 @@ static int vita_hdmi_init(struct vita_display *vd)
 		return ret;
 	drm_plane_helper_add(&vd->hdmi_plane, vd->tv ? &vita_tv_plane_helper_funcs :
 						       &vita_hdmi_plane_helper_funcs);
+	if (vd->tv) {
+		ret = drm_universal_plane_init(drm, &vd->overlay_plane, BIT(0), &vita_plane_funcs,
+					       vita_overlay_formats,
+					       ARRAY_SIZE(vita_overlay_formats),
+					       NULL, DRM_PLANE_TYPE_OVERLAY, "hdmi-overlay");
+		if (ret)
+			return ret;
+		drm_plane_helper_add(&vd->overlay_plane, &vita_tv_overlay_helper_funcs);
+		drm_plane_create_blend_mode_property(&vd->overlay_plane,
+						     BIT(DRM_MODE_BLEND_PIXEL_NONE) |
+						     BIT(DRM_MODE_BLEND_PREMULTI) |
+						     BIT(DRM_MODE_BLEND_COVERAGE));
+	}
 	ret = drm_crtc_init_with_planes(drm, &vd->hdmi_crtc, &vd->hdmi_plane, NULL,
 					vd->tv ? &vita_tv_crtc_funcs : &vita_hdmi_crtc_funcs,
 					"hdmi");

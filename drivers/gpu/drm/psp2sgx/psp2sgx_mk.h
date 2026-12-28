@@ -108,10 +108,13 @@ enum {
 	SGX_MK_OP_WAIT_EVENT,	/* until MASTER_EVENT_STATUS & mask, by event; then cleared */
 	SGX_MK_OP_DONE,		/* DONE counted, the wake check */
 	/*
-	 * until MASTER_EVENT_STATUS & (mask | value), by event, both then cleared: with a value
-	 * bit set the list goes on at the next op, otherwise reg ops on
+	 * until MASTER_EVENT_STATUS & (mask | value), by event, both then cleared: if any mask bit
+	 * (TA_FINISHED) is set the list jumps reg ops on, otherwise (value / DPM OOM) it goes on
+	 * at the next op
 	 */
 	SGX_MK_OP_WAIT_TA,
+	/* if MASTER_EVENT_STATUS & mask, clear mask|value and jump reg ops on (non-blocking) */
+	SGX_MK_OP_SKIP_EVENT,
 	SGX_MK_OP_JUMP,		/* on at the op reg ops on (a WAIT_TA before it) */
 	SGX_MK_OP_VALUE,	/* nothing: its value sits in the data slot */
 	SGX_MK_OP_SLOT_COPY,	/* the data slot word of op reg ops on = that of op mask ops on */

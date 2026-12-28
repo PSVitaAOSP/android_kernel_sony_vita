@@ -1248,7 +1248,7 @@ static int mk_body_split(struct psp2sgx_job *job)
 		mk_ta_prefix(&m);
 		for (i = 0; i < handoff && !m.err; i++) {
 			const struct psp2sgx_step *s = &job->steps[i];
-			u32 wait = m.n;
+			u32 wait = m.n, skip;
 
 			if (s->kind != STEP_WAIT || s->what != WAIT_TA) {
 				mk_step(&m, job, s, false, NULL);
@@ -1257,12 +1257,16 @@ static int mk_body_split(struct psp2sgx_job *job)
 			mk_add(&m, SGX_MK_OP_WAIT_TA, 0, SGX_EVENT_TA_FINISHED,
 			       SGX_EVENT_DPM_OUT_OF_MEMORY);
 			/* On rare DPM OOM: wait for any prior 3D to finish and free its
-			 * pages before running the partial render. */
+			 * pages, then re-check TA_FINISHED before aborting into a partial. */
 			job->mk_ta_oom_wait_idx = (u16)m.n;
 			mk_add(&m, SGX_MK_OP_WAIT_STATE, SGX_MK_3D_DONE, 0, 0);
+			skip = m.n;
+			mk_add(&m, SGX_MK_OP_SKIP_EVENT, 0, SGX_EVENT_TA_FINISHED,
+			       SGX_EVENT_DPM_OUT_OF_MEMORY);
 			mk_3d_prefix(&m);
 			mk_partial(&m, job, after_ta + 1, end, wait, NULL);
 			m.ops[wait].reg = m.n - wait;
+			m.ops[skip].reg = m.n - skip;
 			if (s->mask != SGX_EVENT_TA_FINISHED || s->value != SGX_EVENT_TA_FINISHED)
 				mk_add(&m, SGX_MK_OP_POLL, s->reg, s->mask, s->value);
 		}

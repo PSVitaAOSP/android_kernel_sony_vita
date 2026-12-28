@@ -576,6 +576,7 @@ static bool ops_ok(const struct psp2sgx_mk_op *ops, u32 nops, const unsigned lon
 		case SGX_MK_OP_SAVE_STALLED:
 			break;
 		case SGX_MK_OP_WAIT_TA:
+		case SGX_MK_OP_SKIP_EVENT:
 			/* on ahead, at a segment's start: the op after a JUMP */
 			t = target(ops, nops, n, op->reg);
 			if (t <= n + 1 || t == nops || ops[t - 1].op != SGX_MK_OP_JUMP)
@@ -654,8 +655,8 @@ static void segment_start(struct mk_compiler *c, u32 n)
 static bool ends_segment(u8 op)
 {
 	return op == SGX_MK_OP_WAIT_EVENT || op == SGX_MK_OP_WAIT_TA ||
-	       op == SGX_MK_OP_WAIT_STATE || op == SGX_MK_OP_WAIT_PAGES ||
-	       op == SGX_MK_OP_JUMP;
+	       op == SGX_MK_OP_SKIP_EVENT || op == SGX_MK_OP_WAIT_STATE ||
+	       op == SGX_MK_OP_WAIT_PAGES || op == SGX_MK_OP_JUMP;
 }
 
 u32 psp2sgx_mk_values(u32 *slot, const struct psp2sgx_mk_op *ops, u32 nops,
@@ -990,12 +991,38 @@ static int compile(struct mk_compiler *c, const struct psp2sgx_mk_runtime *rt,
 			sgx_usse_st(a, AL, R(0), IMM(SGX_MK_PROGRESS), IMM(1));
 			var++;
 			n++;
+		} else if (n < nops && ops[n].op == SGX_MK_OP_SKIP_EVENT) {
+			/*
+			 * Non-blocking event re-check (e.g. TA_FINISHED after
+			 * WAIT_STATE(3D_DONE)): if any mask bit is set, clear
+			 * mask | value and skip forward reg ops; else fall through.
+			 */
+			const struct psp2sgx_mk_op *op = &ops[n];
+			u32 skip;
+
+			c->code[n] = sgx_usse_here(a);
+			if (c->nforward == FORWARD_MAX)
+				return -EINVAL;
+			sgx_usse_limm(a, AL, R(7), op->mask);
+			sgx_usse_ldr(a, R(10), SGX_MASTER_EVENT_STATUS, 0);
+			sgx_usse_wdf(a, 0);
+			sgx_usse_test(a, AL, 0, SGX_USSE_TST_AND, SGX_USSE_ZERO, R(10), R(7));
+			skip = a->len;
+			sgx_usse_ba_index(a, SGX_USSE_P0, 0);
+			sgx_usse_st(a, AL, R(0), IMM(SGX_MK_PROGRESS), IMM(1));
+			sgx_usse_limm(a, AL, R(8), op->mask | op->value);
+			sgx_usse_str(a, AL, SGX_MASTER_EVENT_HOST_CLEAR, R(8));
+			c->forward[c->nforward].at = a->len;
+			c->forward[c->nforward++].target = n + op->reg;
+			sgx_usse_ba_index(a, AL, 0);
+			patch(a, skip, sgx_usse_here(a));
+			n++;
 		} else if (n < nops) {
 			/*
 			 * The event wait that ends the segment: not met, the stream goes
-			 * on here at a later run; met, the event cleared.  A WAIT_TA's
-			 * value bits (the DPM out of memory) go on at the next op, its
-			 * mask (TA_FINISHED) reg ops on.
+			 * on here at a later run; met, the event cleared.  A WAIT_TA
+			 * checks its mask (TA_FINISHED) first so simultaneous TA_FINISHED
+			 * and DPM OOM take the normal path instead of a spurious partial.
 			 */
 			const struct psp2sgx_mk_op *op = &ops[n];
 			bool ta = op->op == SGX_MK_OP_WAIT_TA;
@@ -1017,11 +1044,11 @@ static int compile(struct mk_compiler *c, const struct psp2sgx_mk_runtime *rt,
 			if (ta) {
 				if (c->nforward == FORWARD_MAX)
 					return -EINVAL;
-				sgx_usse_limm(a, AL, R(8), op->value);
+				sgx_usse_limm(a, AL, R(8), op->mask);
 				sgx_usse_test(a, AL, 0, SGX_USSE_TST_AND, SGX_USSE_ZERO, R(10), R(8));
 				c->forward[c->nforward].at = a->len;
 				c->forward[c->nforward++].target = n + op->reg;
-				sgx_usse_ba_index(a, SGX_USSE_P0, 0);
+				sgx_usse_ba_index(a, SGX_USSE_NOT_P0, 0);
 			}
 			n++;
 		}

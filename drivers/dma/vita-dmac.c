@@ -436,7 +436,7 @@ static void vita_dmac_remove(struct platform_device *pdev)
 static int vita_dmac_suspend(struct device *dev)
 {
 	struct vita_dmac *dmac = dev_get_drvdata(dev);
-	int i;
+	int i, j, ret;
 
 	for (i = 0; i < VITA_DMAC_CHANS; i++) {
 		struct vita_dmac_chan *ch = &dmac->chans[i];
@@ -447,9 +447,22 @@ static int vita_dmac_suspend(struct device *dev)
 		ch->suspended = true;
 		spin_unlock_irqrestore(&ch->vc.lock, flags);
 
-		readl_poll_timeout(ch->regs + DMAC_STAT, stat,
-				   !READ_ONCE(ch->active) && !(stat & DMAC_STAT_BUSY),
-				   10, 50000);
+		ret = readl_poll_timeout(ch->regs + DMAC_STAT, stat,
+					 !READ_ONCE(ch->active) && !(stat & DMAC_STAT_BUSY),
+					 10, 50000);
+		if (ret) {
+			dev_err(dev, "channel %d failed to idle on suspend (%d)\n", i, ret);
+			for (j = i; j >= 0; j--) {
+				struct vita_dmac_chan *r = &dmac->chans[j];
+
+				spin_lock_irqsave(&r->vc.lock, flags);
+				r->suspended = false;
+				if (!r->active)
+					vita_dmac_start_next(r);
+				spin_unlock_irqrestore(&r->vc.lock, flags);
+			}
+			return -EBUSY;
+		}
 		synchronize_irq(ch->irq);
 		vchan_synchronize(&ch->vc);
 	}

@@ -359,27 +359,28 @@ static int vita_pcm_trigger(struct snd_soc_component *component,
 	struct vita_audio *va = snd_soc_component_get_drvdata(component);
 	struct vita_pcm_dir *d = vita_substream_dir(va, substream);
 	void __iomem *c = vita_dir_ch(va, d);
+	unsigned long flags;
 	u32 st;
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
+		spin_lock_irqsave(&va->lock, flags);
 		writel(readl(c + DMAC_INTSTAT), c + DMAC_INTSTAT);
-		spin_lock(&va->lock);
 		d->substream = substream;
+		writel(d->tags_dma | DMAC_TAG_LINK, c + DMAC_CHAIN);
 		writel(readl(va->dmac + DMAC_GATE_MASK(0)) | BIT(d->ch),
 		       va->dmac + DMAC_GATE_MASK(0));
-		spin_unlock(&va->lock);
-		writel(d->tags_dma | DMAC_TAG_LINK, c + DMAC_CHAIN);
+		spin_unlock_irqrestore(&va->lock, flags);
 		return 0;
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
+		spin_lock_irqsave(&va->lock, flags);
 		writel(0, c + DMAC_CTRL);
-		spin_lock(&va->lock);
 		writel(readl(va->dmac + DMAC_GATE_MASK(0)) & ~BIT(d->ch),
 		       va->dmac + DMAC_GATE_MASK(0));
 		d->substream = NULL;
-		spin_unlock(&va->lock);
+		spin_unlock_irqrestore(&va->lock, flags);
 		/* The next start reloads the chain from the first tag */
 		return readl_poll_timeout_atomic(c + DMAC_STATUS, st, !(st & DMAC_STATUS_BUSY),
 						 1, 1000);

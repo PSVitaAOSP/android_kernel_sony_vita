@@ -953,19 +953,24 @@ static int vip_stream_start(struct vita_vip *vip)
 		return ret;
 	ret = vip_query(vip, vip->width, vip->height, vip->refs, &len);
 	if (ret)
-		return ret;
+		goto err_off;
 	if (len > vip->frame_size) {
 		dev_err(vip->dev, "frame memory: %#x needed, %#x given\n", len, vip->frame_size);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto err_off;
 	}
 open_stream:
 	ret = vip_stream_open(vip);
 	if (ret)
-		return ret;
+		goto err_off;
 	dev_dbg(vip->dev, "stream open: %ux%u, %u references; ring %#x (%#x), work 2 x %#x, frame %pa\n",
 		 vip->width, vip->height, vip->refs, area_read(vip, BUF_RING, BUF_BASE),
 		 vip->ring_size, vip->work_size, &vip->frame_pa);
 	return 0;
+
+err_off:
+	vip_off(vip);
+	return ret;
 }
 
 static bool both_in(struct vita_vip *vip, u32 a, u32 b)

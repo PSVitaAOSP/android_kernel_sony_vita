@@ -799,7 +799,26 @@ static void mk_ta_prefix(struct mk_build *m)
 	mk_add(m, SGX_MK_OP_WRITE, SGX_BIF_TA_REQ_BASE, 0, PSP2SGX_SCENE_BASE);
 }
 
-/* 3D prefix: runs with TA idle (after WAIT_TA_IDLE), matching Azahar sgxd_recipe_3d_kick */
+/*
+ * Overlapped 3D cache invalidation: broadcast DCU/TCU/USE invalidates without
+ * polling DCU/TCU completion over an active TA, invalidate TSP parameter cache
+ * and 3D-only PDS_INV1 (skipping shared PDS_INV_CSC which TA already cleared
+ * in mk_ta_prefix), and poll only DSC_INV1.
+ */
+static void mk_3d_caches(struct mk_build *m)
+{
+	mk_add(m, SGX_MK_OP_WRITE, SGX_DCU_ICTRL, 0, 1);
+	mk_add(m, SGX_MK_OP_WRITE, SGX_TCU_ICTRL, 0, 1);
+	mk_add(m, SGX_MK_OP_WRITE, SGX_USE_CACHE, 0, 1);
+	mk_add(m, SGX_MK_OP_WRITE, SGX_TSP_PARAMETER_CACHE, 0, 1);
+	mk_add(m, SGX_MK_OP_WRITE, SGX_PDS_INV1, 0, 1);
+	mk_add(m, SGX_MK_OP_POLL, SGX_PDS_CACHE_STATUS,
+	       SGX_PDS_CACHE_DSC_INV1, SGX_PDS_CACHE_DSC_INV1);
+	mk_add(m, SGX_MK_OP_WRITE, SGX_PDS_CACHE_HOST_CLEAR, 0,
+	       SGX_PDS_CACHE_DSC_INV1);
+}
+
+/* 3D prefix: clocks and 3D/ZLS requestor bases (safe alongside active TA) */
 static void mk_3d_prefix(struct mk_build *m)
 {
 	mk_add(m, SGX_MK_OP_WRITE, SGX_CLKGATECTL2, 0, SGX_CLKGATECTL2_USE_ON);
@@ -1189,8 +1208,8 @@ static int mk_body_split(struct psp2sgx_job *job)
 			}
 			mk_add(&m, SGX_MK_OP_WAIT_TA, 0, SGX_EVENT_TA_FINISHED,
 			       SGX_EVENT_DPM_OUT_OF_MEMORY);
-			/* On rare DPM OOM: release TA_BUSY so any prior 3D can complete
-			 * WAIT_TA_IDLE and free its pages, then wait for that 3D to finish. */
+			/* On rare DPM OOM: release TA_BUSY and wait for any prior 3D to
+			 * finish and free its pages before running the partial render. */
 			mk_add(&m, SGX_MK_OP_STORE_STATE, SGX_MK_TA_BUSY, 0, 0);
 			mk_add(&m, SGX_MK_OP_WAIT_STATE, SGX_MK_3D_DONE, 0, 0);
 			mk_add(&m, SGX_MK_OP_BIF_SLOT, 0, 0x0000f000u, 0);
@@ -1236,12 +1255,10 @@ static int mk_body_split(struct psp2sgx_job *job)
 			} else if (s->kind == STEP_BEFORE_3D) {
 				mk_add(&m, SGX_MK_OP_STORE_STATE, SGX_MK_RELOAD, 0, 0);
 				mk_slc_req(&m, 0x44);
-				mk_caches(&m, SGX_PDS_CACHE_CSC_INV | SGX_PDS_CACHE_DSC_INV1);
+				mk_3d_caches(&m);
 				mk_slc_req(&m, 0x44);
 			} else if (s->kind == STEP_WAIT && s->what == WAIT_3D) {
 				mk_step(&m, job, s, false, dummy);
-				/* Wait for any overlapped TA to finish before 3D teardown (Azahar) */
-				mk_add(&m, SGX_MK_OP_WAIT_TA_IDLE, 0, 0, 0);
 			} else {
 				mk_step(&m, job, s, false, dummy);
 			}
@@ -1868,11 +1885,11 @@ static int mk_publish(struct psp2sgx_job *job, struct dma_fence *fence)
 		mk_fill_slot(sgx->mk.region + SGX_MK_SLOTS + idx * SGX_MK_DATA_WORDS * 4,
 			     m.ops, s_ta);
 
-		/* 2. Assemble & compile 3D-stream list (runs after TA finishes) */
+		/* 2. Assemble & compile 3D-stream list (runs after this job's TA finishes;
+		 * overlaps concurrently with subsequent jobs' TA via mk_3d_caches()). */
 		m.n = 0;
 		m.err = 0;
 		mk_add(&m, SGX_MK_OP_WAIT_STATE, SGX_MK_TA_DONE, 0, seq);
-		mk_add(&m, SGX_MK_OP_WAIT_TA_IDLE, 0, 0, 0);
 		mk_add(&m, SGX_MK_OP_COUNT, SGX_MK_D3_KICKS, 0, 0);
 		mk_add(&m, SGX_MK_OP_BIF_SLOT, 0, 0x0000f000u, (u32)hw_slot << 12);
 		mk_3d_prefix(&m);

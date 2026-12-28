@@ -627,7 +627,6 @@ static bool ops_ok(const struct psp2sgx_mk_op *ops, u32 nops, const unsigned lon
 			if (op->reg >= SGX_MK_STATE_WORDS || op->value >= 0x80)
 				return false;
 			break;
-		case SGX_MK_OP_WAIT_TA_IDLE:
 		case SGX_MK_OP_WAIT_PAGES:
 		case SGX_MK_OP_BIF_SLOT:
 			break;
@@ -655,8 +654,8 @@ static void segment_start(struct mk_compiler *c, u32 n)
 static bool ends_segment(u8 op)
 {
 	return op == SGX_MK_OP_WAIT_EVENT || op == SGX_MK_OP_WAIT_TA ||
-	       op == SGX_MK_OP_WAIT_STATE || op == SGX_MK_OP_WAIT_TA_IDLE ||
-	       op == SGX_MK_OP_WAIT_PAGES || op == SGX_MK_OP_JUMP;
+	       op == SGX_MK_OP_WAIT_STATE || op == SGX_MK_OP_WAIT_PAGES ||
+	       op == SGX_MK_OP_JUMP;
 }
 
 u32 psp2sgx_mk_values(u32 *slot, const struct psp2sgx_mk_op *ops, u32 nops,
@@ -946,21 +945,6 @@ static int compile(struct mk_compiler *c, const struct psp2sgx_mk_runtime *rt,
 		}
 		if (n < nops && ops[n].op == SGX_MK_OP_JUMP) {
 			sgx_usse_ba_index(a, AL, c->code[n + ops[n].reg]);
-			n++;
-		} else if (n < nops && ops[n].op == SGX_MK_OP_WAIT_TA_IDLE) {
-			u32 here = sgx_usse_here(a), met;
-
-			c->code[n] = here;
-			sgx_usse_ld(a, AL, R(10), R(0), IMM(SGX_MK_TA_BUSY), 0);
-			sgx_usse_wdf(a, 0);
-			sgx_usse_test(a, AL, 0, SGX_USSE_TST_AND, SGX_USSE_NONZERO, R(10), R(10));
-			met = a->len;
-			sgx_usse_ba_index(a, SGX_USSE_NOT_P0, 0);
-			sgx_usse_limm(a, AL, R(9), here);
-			sgx_usse_st(a, AL, R(0), IMM(resume_word), R(9));
-			sgx_usse_ba_index(a, AL, rt->blocked[stream]);
-			patch(a, met, sgx_usse_here(a));
-			sgx_usse_st(a, AL, R(0), IMM(SGX_MK_PROGRESS), IMM(1));
 			n++;
 		} else if (n < nops && ops[n].op == SGX_MK_OP_WAIT_PAGES) {
 			const struct psp2sgx_mk_op *op = &ops[n];

@@ -62,6 +62,24 @@ static struct psp2sgx_bo_map *find_map(struct psp2sgx_bo *bo,
 	return NULL;
 }
 
+#define PSP2SGX_VA_QUARANTINE_MAX	128u
+
+/* Caller holds vm->lock. Releases quarantined VA ranges and bumps tlb_gen once. */
+void psp2sgx_vm_flush_quarantine(struct psp2sgx_vm *vm)
+{
+	struct psp2sgx_bo_map *m, *tmp;
+
+	if (!vm->free_va_count)
+		return;
+	list_for_each_entry_safe(m, tmp, &vm->free_va_list, link) {
+		list_del(&m->link);
+		drm_mm_remove_node(&m->node);
+		kfree(m);
+	}
+	vm->free_va_count = 0;
+	atomic_inc(&vm->tlb_gen);
+}
+
 int psp2sgx_bo_map_get(struct psp2sgx_bo *bo, struct psp2sgx_vm *vm, u32 *va)
 {
 	struct drm_gem_object *obj = bo->gem;
@@ -93,6 +111,14 @@ int psp2sgx_bo_map_get(struct psp2sgx_bo *bo, struct psp2sgx_vm *vm, u32 *va)
 					  heap_range[bo->heap].start,
 					  heap_range[bo->heap].end,
 					  DRM_MM_INSERT_BEST);
+	if (err == -ENOSPC && vm->free_va_count) {
+		psp2sgx_vm_flush_quarantine(vm);
+		err = drm_mm_insert_node_in_range(&vm->mm, &m->node, obj->size,
+						  SGX_MMU_PAGE_SIZE, 0,
+						  heap_range[bo->heap].start,
+						  heap_range[bo->heap].end,
+						  DRM_MM_INSERT_BEST);
+	}
 	if (!err) {
 		if (sgt)
 			err = psp2sgx_vm_map_sgt(vm, m->node.start, sgt,
@@ -135,12 +161,16 @@ void psp2sgx_bo_map_put(struct psp2sgx_bo *bo, struct psp2sgx_vm *vm)
 	list_del(&m->link);
 	mutex_unlock(&bo->lock);
 
+	/* Zero PTEs and quarantine the VA node so no new BO can reuse this VA
+	 * until a batched BIF TLB invalidation runs (cuts ser_tlb stalls). */
 	mutex_lock(&vm->lock);
-	psp2sgx_vm_unmap(vm, m->node.start, m->node.size);
-	drm_mm_remove_node(&m->node);
+	psp2sgx_vm_unmap_no_inval(vm, m->node.start, m->node.size);
+	m->vm = NULL;
+	list_add_tail(&m->link, &vm->free_va_list);
+	if (++vm->free_va_count >= PSP2SGX_VA_QUARANTINE_MAX)
+		psp2sgx_vm_flush_quarantine(vm);
 	mutex_unlock(&vm->lock);
 	psp2sgx_vm_put(vm);
-	kfree(m);
 }
 
 int psp2sgx_gem_open(struct drm_gem_object *obj, struct drm_file *file)

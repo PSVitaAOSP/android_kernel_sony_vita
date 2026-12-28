@@ -47,6 +47,7 @@ struct psp2sgx_vm *psp2sgx_vm_create(struct psp2sgx_device *sgx)
 	kref_init(&vm->ref);
 	atomic_set(&vm->tlb_gen, 1);
 	mutex_init(&vm->lock);
+	INIT_LIST_HEAD(&vm->free_va_list);
 	vm->pd = table_alloc(sgx, &vm->pd_dma);
 	if (!vm->pd) {
 		kfree(vm);
@@ -68,6 +69,9 @@ static void psp2sgx_vm_release(struct kref *ref)
 	struct psp2sgx_device *sgx = vm->sgx;
 	unsigned int n;
 
+	mutex_lock(&vm->lock);
+	psp2sgx_vm_flush_quarantine(vm);
+	mutex_unlock(&vm->lock);
 	drm_mm_takedown(&vm->mm);
 	for (n = 0; n < SGX_MMU_ENTRIES; n++)
 		if (vm->pt[n])
@@ -162,7 +166,7 @@ int psp2sgx_vm_map_contig(struct psp2sgx_vm *vm, u32 va, phys_addr_t pa,
 	return 0;
 }
 
-void psp2sgx_vm_unmap(struct psp2sgx_vm *vm, u32 va, size_t size)
+void psp2sgx_vm_unmap_no_inval(struct psp2sgx_vm *vm, u32 va, size_t size)
 {
 	u32 at;
 
@@ -173,6 +177,11 @@ void psp2sgx_vm_unmap(struct psp2sgx_vm *vm, u32 va, size_t size)
 			*pte = 0;
 	}
 	wmb();
+}
+
+void psp2sgx_vm_unmap(struct psp2sgx_vm *vm, u32 va, size_t size)
+{
+	psp2sgx_vm_unmap_no_inval(vm, va, size);
 	atomic_inc(&vm->tlb_gen);
 }
 

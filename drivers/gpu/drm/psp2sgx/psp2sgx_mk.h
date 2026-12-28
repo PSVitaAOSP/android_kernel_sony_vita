@@ -77,7 +77,6 @@ enum {
 	SGX_MK_TA_DONE,		/* GPU: TA stream completions (and serial jobs) */
 	SGX_MK_3D_DONE,		/* GPU: 3D stream completions (and serial jobs) */
 	SGX_MK_RELOAD,		/* GPU: nonzero if current scene ran a partial render */
-	SGX_MK_TA_BUSY,		/* GPU: nonzero while a split TA is in flight */
 	SGX_MK_TA_SCENES,	/* GPU: split TAs binned and stored */
 	SGX_MK_D3_KICKS,	/* GPU: split 3Ds started */
 	SGX_MK_BIF_BANK0,	/* GPU: shadow of BIF_BANK0 for atomic TA/3D slot updates */
@@ -127,7 +126,6 @@ enum {
 	SGX_MK_OP_WAIT_STATE,	/* until (s32)(state[reg] - slot) >= 0, yielding if not met */
 	SGX_MK_OP_WRITE_RELOAD,	/* reg = state[RELOAD] ? slot[n-1] : slot[n] (after OP_VALUE) */
 	SGX_MK_OP_STORE_STATE,	/* state[reg] = value (value < 0x80) */
-	SGX_MK_OP_WAIT_TA_IDLE,	/* until state[SGX_MK_TA_BUSY] == 0, yielding if not met */
 	SGX_MK_OP_WAIT_PAGES,	/* until TA_SCENES==D3_KICKS or (PAGE_STATUS>>16) <= value */
 	SGX_MK_OP_BIF_SLOT,	/* atomic BIF_BANK0 = (BIF_BANK0 & ~mask) | slot_val on all banks */
 	SGX_MK_OP_LAST = SGX_MK_OP_BIF_SLOT,

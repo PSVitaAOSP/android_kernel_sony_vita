@@ -143,7 +143,6 @@ struct psp2sgx_device {
 	u32 mk_late_kicks;		/* runs kicked for a job a run found after BUSY 0 */
 	u32 mk_split;			/* jobs published on dual-stream path */
 	u32 mk_split_busy;		/* split jobs published while prior 3D in flight */
-	u32 mk_split_xvm;		/* split jobs crossing VM via BIF_BANK0 */
 	u32 mk_ta_wakes;		/* TA wakeup kicks issued while BUSY == 1 */
 	u32 mk_ser_vm;			/* serial fallback: VM switch */
 	u32 mk_ser_tlb;			/* serial fallback: same VM, TLB gen changed */
@@ -233,6 +232,8 @@ struct psp2sgx_vm {
 	struct psp2sgx_device *sgx;
 	struct mutex lock;
 	struct drm_mm mm;
+	struct list_head free_va_list;	/* quarantined unmapped VA nodes awaiting TLB inval */
+	u32 free_va_count;
 	u32 *pd;
 	dma_addr_t pd_dma;
 	u32 *pt[SGX_MMU_ENTRIES];
@@ -308,7 +309,9 @@ int psp2sgx_vm_map_sgt(struct psp2sgx_vm *vm, u32 va, struct sg_table *sgt,
 		       size_t size, u32 flags);
 int psp2sgx_vm_map_contig(struct psp2sgx_vm *vm, u32 va, phys_addr_t pa,
 			  size_t size, u32 flags);
+void psp2sgx_vm_unmap_no_inval(struct psp2sgx_vm *vm, u32 va, size_t size);
 void psp2sgx_vm_unmap(struct psp2sgx_vm *vm, u32 va, size_t size);
+void psp2sgx_vm_flush_quarantine(struct psp2sgx_vm *vm);
 /* The PTE at va, 0 when there is no page table (diagnostics) */
 u32 psp2sgx_vm_pte_read(struct psp2sgx_vm *vm, u32 va);
 bool psp2sgx_vm_node_at(struct psp2sgx_vm *vm, u32 va, u32 *start, u32 *size);

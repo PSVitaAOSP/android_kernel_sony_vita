@@ -127,8 +127,10 @@ int psp2sgx_bo_map_get(struct psp2sgx_bo *bo, struct psp2sgx_vm *vm, u32 *va)
 			err = psp2sgx_vm_map_contig(vm, m->node.start,
 						    to_psp2sgx_cdram_bo(obj)->node.start,
 						    obj->size, 0);
-		if (err)
+		if (err) {
+			psp2sgx_vm_unmap_no_inval(vm, m->node.start, obj->size);
 			drm_mm_remove_node(&m->node);
+		}
 	}
 	mutex_unlock(&vm->lock);
 	if (err) {

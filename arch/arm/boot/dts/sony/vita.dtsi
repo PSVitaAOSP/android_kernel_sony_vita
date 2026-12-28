@@ -761,6 +761,21 @@
 					};
 
 					/*
+					 * VDDC feeds the codec engine (Venezia) and VIP.
+					 * ScePower uses +0x68 (<=111 MHz VIP, 166 MHz Venezia)
+					 * at boot and raises to +0x60 for 222 MHz VIP (333 MHz
+					 * Venezia).
+					 */
+					vddc: vddc {
+						regulator-name = "vddc";
+						regulator-min-microvolt = <800000>;
+						regulator-max-microvolt = <1200000>;
+						regulator-always-on;
+						nvmem-cells = <&vid_vddc_111>;
+						nvmem-cell-names = "boot-vid";
+					};
+
+					/*
 					 * VDDG feeds the GPU and its crossbar.
 					 * The boot loader sets the highest
 					 * voltage of the GPU at 222 MHz, the
@@ -890,6 +905,9 @@
 			reg-names = "mailbox", "tas", "gate", "baseclk", "pervasive2";
 			interrupts = <GIC_SPI 24 IRQ_TYPE_LEVEL_HIGH>;	/* ID 56, SceVipMailbox0 */
 			resets = <&reset 13>;
+			vddc-supply = <&vddc>;
+			nvmem-cells = <&vid_vddc_222>, <&vid_vddc_111>;
+			nvmem-cell-names = "vid-222", "vid-111";
 			memory-region = <&vip_block>;
 			sony,iftu2 = <&iftu2>;
 		};
@@ -989,6 +1007,28 @@
 
 				vid_gpu_166: vid@4c {
 					reg = <0x4c 0x4>;
+				};
+
+				/*
+				 * VDDC (power.skprx 3.65): +0x60 for 222 MHz VIP /
+				 * 333 MHz Venezia; +0x64 for 166 MHz VIP / 222 MHz
+				 * Venezia; +0x68 for <=111 MHz VIP / 166 MHz Venezia;
+				 * +0x6c for <=111 MHz Venezia.
+				 */
+				vid_vddc_222: vid@60 {
+					reg = <0x60 0x4>;
+				};
+
+				vid_vddc_166: vid@64 {
+					reg = <0x64 0x4>;
+				};
+
+				vid_vddc_111: vid@68 {
+					reg = <0x68 0x4>;
+				};
+
+				vid_vddc_low: vid@6c {
+					reg = <0x6c 0x4>;
 				};
 			};
 		};

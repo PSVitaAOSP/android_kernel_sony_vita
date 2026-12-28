@@ -26,8 +26,10 @@
 #include <linux/of.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
+#include <linux/regulator/consumer.h>
 #include <linux/reset.h>
 #include <linux/slab.h>
+#include <linux/soc/sony/vita-vid.h>
 #include <linux/uaccess.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
@@ -137,6 +139,7 @@
 #define GATE_VIP		0x34
 #define BASECLK_VIP		0x30
 #define  BASECLK_VIP_111MHZ	4		/* the fastest at the boot voltage (ScePower) */
+#define  BASECLK_VIP_222MHZ	6		/* requires VDDC VID +0x60 (power.skprx) */
 
 /* SMC 0x111: a reset the secure world keeps, named by the page offset's low 12 bits */
 #define SMC_RESET		0x111
@@ -162,6 +165,9 @@ struct vita_vip {
 	struct device *dev;
 	void __iomem *mbox, *tas, *gate, *baseclk, *p2;
 	struct reset_control *reset;
+	struct regulator *vddc;
+	u32 vddc_uv_111;
+	u32 vddc_uv_222;
 	int irq;
 	void *block;
 	phys_addr_t block_pa;
@@ -294,6 +300,13 @@ static void vip_off(struct vita_vip *vip)
 	reset_control_assert(vip->reset);
 	vip_smc(SMC_RESET, SMC_RESET_VIP_BUS, 1);
 	writel(0, vip->baseclk + BASECLK_VIP);
+	if (vip->vddc_uv_111) {
+		int ret = regulator_set_voltage(vip->vddc, vip->vddc_uv_111, 1200000);
+
+		if (ret)
+			dev_warn(vip->dev, "cannot lower vddc to %u uV (%d)\n",
+				 vip->vddc_uv_111, ret);
+	}
 	vip->on = false;
 }
 
@@ -338,7 +351,9 @@ static int vip_on(struct vita_vip *vip)
 	/* power-on (0x8100d184) */
 	writel(readl(vip->gate + GATE_VIP) | 1, vip->gate + GATE_VIP);
 	ret = vip_smc(SMC_RESET, SMC_RESET_VIP_BUS, 0);
-	if (ret)
+	if (ret == 1)
+		dev_dbg(vip->dev, "SMC 0x111 deasserted (prev 1)\n");
+	else if (ret)
 		dev_warn(vip->dev, "SMC 0x111 returned %#x\n", ret);
 	writel(vip->block_pa, vip->p2 + P2_BLOCK);
 	if (vip->frame_va) {
@@ -365,7 +380,18 @@ static int vip_on(struct vita_vip *vip)
 	writel(vip->block_pa + VIP_BLOCK_SIZE, vip->p2 + P2_REGION(2));
 	writel(vip->block_pa + VIP_BLOCK_SIZE, vip->p2 + P2_REGION(3));
 	dmb(sy);
-	writel(BASECLK_VIP_111MHZ, vip->baseclk + BASECLK_VIP);
+	if (vip->vddc_uv_222) {
+		ret = regulator_set_voltage(vip->vddc, vip->vddc_uv_222, 1200000);
+		if (ret) {
+			dev_warn(vip->dev, "cannot raise vddc to %u uV (%d), staying at 111 MHz\n",
+				 vip->vddc_uv_222, ret);
+			writel(BASECLK_VIP_111MHZ, vip->baseclk + BASECLK_VIP);
+		} else {
+			writel(BASECLK_VIP_222MHZ, vip->baseclk + BASECLK_VIP);
+		}
+	} else {
+		writel(BASECLK_VIP_111MHZ, vip->baseclk + BASECLK_VIP);
+	}
 
 	/* the library's init (0x810040c0): the block's words, then the units out of reset */
 	block_write(vip, VIP_LOCKS + 0x34, 0xe3108004);
@@ -2416,6 +2442,33 @@ static int vita_vip_probe(struct platform_device *pdev)
 	vip->reset = devm_reset_control_get_exclusive(dev, NULL);
 	if (IS_ERR(vip->reset))
 		return dev_err_probe(dev, PTR_ERR(vip->reset), "no reset\n");
+	vip->vddc = devm_regulator_get_optional(dev, "vddc");
+	if (IS_ERR(vip->vddc)) {
+		if (PTR_ERR(vip->vddc) != -ENODEV)
+			return dev_err_probe(dev, PTR_ERR(vip->vddc), "no vddc\n");
+		vip->vddc = NULL;
+	} else {
+		u32 vid222, vid111;
+
+		if (!vita_vid_read_min(dev->of_node, "vid-222", &vid222) &&
+		    !vita_vid_read_min(dev->of_node, "vid-111", &vid111) &&
+		    vid222 > 0 && vid222 < VITA_VID_REF_UV / VITA_VID_STEP_UV &&
+		    vid111 > 0 && vid111 < VITA_VID_REF_UV / VITA_VID_STEP_UV) {
+			u32 uv222 = VITA_VID_REF_UV - vid222 * VITA_VID_STEP_UV;
+			u32 uv111 = VITA_VID_REF_UV - vid111 * VITA_VID_STEP_UV;
+
+			if (uv222 >= 800000 && uv222 <= 1200000 &&
+			    uv111 >= 800000 && uv111 <= 1200000 && uv222 >= uv111) {
+				vip->vddc_uv_222 = uv222;
+				vip->vddc_uv_111 = uv111;
+				dev_info(dev, "222 MHz at %u mV (VID 0x%x), 111 MHz at %u mV (VID 0x%x)\n",
+					 uv222 / 1000, vid222, uv111 / 1000, vid111);
+			} else {
+				dev_warn(dev, "out-of-range VDDC VIDs 0x%x/0x%x, staying at 111 MHz\n",
+					 vid222, vid111);
+			}
+		}
+	}
 
 	np = of_parse_phandle(dev->of_node, "memory-region", 0);
 	rmem = np ? of_reserved_mem_lookup(np) : NULL;

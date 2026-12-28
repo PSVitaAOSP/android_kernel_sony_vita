@@ -283,17 +283,17 @@ int psp2sgx_hw_init(struct psp2sgx_device *sgx)
 	for (n = 0; n < PSP2SGX_NUM_CORES; n++)
 		sgx_write(sgx, SGX_CORE_BANK(n) + SGX_TA_CLK_GATE, 1);
 	/*
-	 * Sony's 0x0804300F less the two events a job polls for inside its
-	 * run, TWOD_COMPLETE (bit 27) and DPM_3D_MEM_FREE (bit 0).  An enabled
-	 * event that latches during a run leaves the event program's start
-	 * pending, and core 0's PDS clock reads busy until the run ends: a
-	 * poll for that clock in the same run never ends.  DevKit: the next
+	 * Sony's 0x0804300F less events a job polls for or never waits on:
+	 * TWOD_COMPLETE (bit 27), DPM_3D_MEM_FREE (bit 0), and bit 3.  An
+	 * enabled event that latches during a run leaves the event program's
+	 * start pending, and core 0's PDS clock reads busy until the run ends:
+	 * a poll for that clock in the same run never ends.  DevKit: the next
 	 * job's first poll after a 2D completion (tbk59, 0x8008 = 0x880), and
 	 * a small render's wait_3d_idle() when its pages were free before the
 	 * poll's first read (tbk69, 0x8880; the run after it had IR0
 	 * MP3DMEMFREE alone).
 	 */
-	sgx_write(sgx, SGX_MASTER_EVENT_PDS_ENABLE, 0x0004300e);
+	sgx_write(sgx, SGX_MASTER_EVENT_PDS_ENABLE, 0x00043006);
 	sgx_write(sgx, 0x4808, 4);
 	/*
 	 * MASTER_MP_PRIMITIVE: runs of 1000 primitives a core, with SPLIT_MODE.

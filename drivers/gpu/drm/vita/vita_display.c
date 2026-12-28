@@ -300,7 +300,11 @@ struct vita_display {
 	struct vita_iftu_irq_ctx hdmi_iftu_irq_ctx[2];
 	bool hdmi_on;			/* the HDMI CRTC is enabled */
 	int hdmi_last_bank;
+	int hdmi_last_bank_b;
+	u32 hdmi_alpha_b;
+	u32 hdmi_merge_b;
 	struct vita_scanout scan;	/* the scanout's last flip */
+	struct vita_scanout scan_b;	/* plane B's last flip */
 };
 
 static inline struct vita_display *to_vd(struct drm_device *drm)
@@ -811,6 +815,20 @@ static void vita_hdmi_show(struct vita_display *vd, bool on)
 			    s, HDMI_WIDTH, HDMI_HEIGHT, step_x, step_y);
 }
 
+static void vita_hdmi_show_b(struct vita_display *vd, bool on)
+{
+	const struct vita_scanout *s = on && vd->scan_b.paddr[0] ? &vd->scan_b : NULL;
+	u32 step_x = s ? vita_iftu_step(s->width, HDMI_WIDTH) : vd->hdmi_step[0];
+	u32 step_y = s ? vita_iftu_step(s->height, HDMI_HEIGHT) : vd->hdmi_step[1];
+	u32 merge = s ? vd->hdmi_merge_b : 2;
+
+	vita_iftu_set_alpha(vd->hdmi_iftu_b, s ? vd->hdmi_alpha_b : 0x100);
+	writel(merge, vd->hdmi_iftuc + IFTUC_MERGE);
+	writel(readl(vd->hdmi_iftuc + IFTUC_CONTROL) | BIT(0), vd->hdmi_iftuc + IFTUC_CONTROL);
+	vita_iftu_flip_bank(vd->hdmi_iftu_b, vd->hdmi_iftuc, PLANE_B, &vd->hdmi_last_bank_b,
+			    s, HDMI_WIDTH, HDMI_HEIGHT, step_x, step_y);
+}
+
 /*
  * The scanout plane, and while the HDMI CRTC is on IFTU1's plane a as well.
  * IFTU1 runs on DSI1's 720p timing, not the OLED's vblank: it takes the new
@@ -826,16 +844,27 @@ static void vita_iftu_flip(struct vita_display *vd, int plane, const struct vita
 	vita_iftu_flip_bank(vd->iftu[plane], vd->iftuc, plane, &vd->last_bank[plane], s,
 			    OLED_WIDTH, OLED_HEIGHT, step_x, step_y);
 	spin_unlock_irqrestore(&vd->iftu_lock, flags);
-	if (!vd->hdmi || plane != vd->scanout_plane)
+	if (!vd->hdmi)
 		return;
-	spin_lock_irqsave(&vd->hdmi_lock, flags);
-	if (s)
-		vd->scan = *s;
-	else
-		memset(&vd->scan, 0, sizeof(vd->scan));
-	if (vd->hdmi_on)
-		vita_hdmi_show(vd, true);
-	spin_unlock_irqrestore(&vd->hdmi_lock, flags);
+	if (plane == vd->scanout_plane) {
+		spin_lock_irqsave(&vd->hdmi_lock, flags);
+		if (s)
+			vd->scan = *s;
+		else
+			memset(&vd->scan, 0, sizeof(vd->scan));
+		if (vd->hdmi_on)
+			vita_hdmi_show(vd, true);
+		spin_unlock_irqrestore(&vd->hdmi_lock, flags);
+	} else if (plane == PLANE_B) {
+		spin_lock_irqsave(&vd->hdmi_lock, flags);
+		if (s)
+			vd->scan_b = *s;
+		else
+			memset(&vd->scan_b, 0, sizeof(vd->scan_b));
+		if (vd->hdmi_on)
+			vita_hdmi_show_b(vd, true);
+		spin_unlock_irqrestore(&vd->hdmi_lock, flags);
+	}
 }
 
 /* The PS TV's scanout: IFTU1 plane a, scaled to 1280x720, or blank */
@@ -1436,6 +1465,9 @@ static void vita_hdmi_head_enable(struct vita_display *vd)
 	readl(vd->hdmi_iftuc + IFTUC_START);
 	mb();
 	vd->hdmi_last_bank = 0;
+	vd->hdmi_last_bank_b = 0;
+	vd->hdmi_alpha_b = 0x100;
+	vd->hdmi_merge_b = 2;
 	spin_unlock_irqrestore(&vd->hdmi_lock, flags);
 	vita_hdmi_iftu_irqs_enable(vd);
 
@@ -1713,6 +1745,27 @@ static int vita_overlay_plane_atomic_check(struct drm_plane *plane,
 	return vita_plane_check(plane, state, OLED_WIDTH, OLED_HEIGHT);
 }
 
+static void vita_overlay_plane_set_blend(struct vita_display *vd, u32 alpha, u32 merge)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&vd->iftu_lock, flags);
+	vita_iftu_set_alpha(vd->iftu[PLANE_B], alpha);
+	if (vd->iftuc_merge != merge) {
+		writel(merge, vd->iftuc + IFTUC_MERGE);
+		writel(readl(vd->iftuc + IFTUC_CONTROL) | BIT(0), vd->iftuc + IFTUC_CONTROL);
+		vd->iftuc_merge = merge;
+		mb();
+	}
+	spin_unlock_irqrestore(&vd->iftu_lock, flags);
+	if (vd->hdmi) {
+		spin_lock_irqsave(&vd->hdmi_lock, flags);
+		vd->hdmi_alpha_b = alpha;
+		vd->hdmi_merge_b = merge;
+		spin_unlock_irqrestore(&vd->hdmi_lock, flags);
+	}
+}
+
 static void vita_overlay_plane_atomic_update(struct drm_plane *plane,
 					     struct drm_atomic_commit *state)
 {
@@ -1720,22 +1773,32 @@ static void vita_overlay_plane_atomic_update(struct drm_plane *plane,
 	struct drm_plane_state *new = drm_atomic_get_new_plane_state(state, plane);
 	struct drm_framebuffer *fb = new->fb;
 	struct vita_scanout s;
-	unsigned long flags;
+	u32 alpha, merge;
 
 	if (!new->visible || !fb) {
+		vita_overlay_plane_set_blend(vd, 0x100, 2);
 		vita_iftu_flip(vd, PLANE_B, NULL);
 		return;
 	}
-	spin_lock_irqsave(&vd->iftu_lock, flags);
-	vita_iftu_set_alpha(vd->iftu[PLANE_B],
-			    new->pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE ? 0x100 : 0xff);
-	if (vd->iftuc_merge != 2) {
-		writel(2, vd->iftuc + IFTUC_MERGE);
-		writel(readl(vd->iftuc + IFTUC_CONTROL) | BIT(0), vd->iftuc + IFTUC_CONTROL);
-		vd->iftuc_merge = 2;
-		mb();
+	/*
+	 * Silicon-verified IFTU Plane B blending (probe_iftu_b on DevKit):
+	 *   +0xa0 = 1 (alpha == 0x100): per-pixel alpha from framebuffer
+	 *     merge = 2 -> premultiplied: B + A * (1 - Ba)
+	 *     merge = 0 -> straight:      B * Ba + A * (1 - Ba)
+	 *   +0xa0 = 0, +0x8c = 0xff (alpha == 0xff): constant 100% opaque Plane B
+	 */
+	if (new->pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE) {
+		alpha = 0xff;
+		merge = 2;
+	} else if (new->pixel_blend_mode == DRM_MODE_BLEND_COVERAGE) {
+		alpha = 0x100;
+		merge = 0;
+	} else {
+		alpha = 0x100;
+		merge = 2;
 	}
-	spin_unlock_irqrestore(&vd->iftu_lock, flags);
+
+	vita_overlay_plane_set_blend(vd, alpha, merge);
 	vita_plane_scanout(new, OLED_WIDTH, OLED_HEIGHT, &s);
 	vita_iftu_flip(vd, PLANE_B, &s);
 }
@@ -1750,8 +1813,10 @@ static void vita_overlay_plane_atomic_disable(struct drm_plane *plane,
 	if (!old->crtc)
 		return;
 	crtc_state = drm_atomic_get_new_crtc_state(state, old->crtc);
-	if (crtc_state && crtc_state->active)
+	if (crtc_state && crtc_state->active) {
+		vita_overlay_plane_set_blend(vd, 0x100, 2);
 		vita_iftu_flip(vd, PLANE_B, NULL);
+	}
 }
 
 static const struct drm_plane_helper_funcs vita_overlay_plane_helper_funcs = {
@@ -1957,6 +2022,7 @@ static void vita_hdmi_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomi
 	spin_lock_irq(&vd->hdmi_lock);
 	vd->hdmi_on = true;
 	vita_hdmi_show(vd, true);
+	vita_hdmi_show_b(vd, true);
 	spin_unlock_irq(&vd->hdmi_lock);
 }
 
@@ -1967,6 +2033,7 @@ static void vita_hdmi_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atom
 	spin_lock_irq(&vd->hdmi_lock);
 	vd->hdmi_on = false;
 	vita_hdmi_show(vd, false);
+	vita_hdmi_show_b(vd, false);
 	spin_unlock_irq(&vd->hdmi_lock);
 }
 
@@ -2585,8 +2652,14 @@ static int vita_display_take_over(struct vita_display *vd)
 
 		vita_iftu_set_csc(vd->iftu[PLANE_B], oled_csc1, oled_csc2);
 		vita_iftu_set_alpha(vd->iftu[PLANE_B], 0x100);
-		writel(1, vd->iftu[PLANE_B] + IFTU_BANK(0) + BANK_BLANK);
-		writel(1, vd->iftu[PLANE_B] + IFTU_BANK(1) + BANK_BLANK);
+		for (int b = 0; b < 2; b++) {
+			void __iomem *bank = vd->iftu[PLANE_B] + IFTU_BANK(b);
+
+			writel(1, bank + BANK_BLANK);
+			writel(IFTU_OUT_FORMAT, bank + BANK_OUT_FORMAT);
+			writel(OLED_WIDTH, bank + BANK_OUT_WIDTH);
+			writel(OLED_HEIGHT, bank + BANK_OUT_HEIGHT);
+		}
 		writel(0x108, vd->iftu[PLANE_B] + IFTU_INT_ENABLE);
 		writel(0, vd->iftu[PLANE_B] + IFTU_KICK);
 		writel(0, vd->iftu[PLANE_B] + IFTU_INT_STATUS);
@@ -2610,12 +2683,23 @@ static int vita_display_take_over(struct vita_display *vd)
 
 			vita_iftu_set_csc(vd->hdmi_iftu_b, hdmi_csc1, hdmi_csc2_b);
 			vita_iftu_set_alpha(vd->hdmi_iftu_b, 0x100);
+			for (int b = 0; b < 2; b++) {
+				void __iomem *bank = vd->hdmi_iftu_b + IFTU_BANK(b);
+
+				writel(1, bank + BANK_BLANK);
+				writel(IFTU_OUT_FORMAT, bank + BANK_OUT_FORMAT);
+				writel(HDMI_WIDTH, bank + BANK_OUT_WIDTH);
+				writel(HDMI_HEIGHT, bank + BANK_OUT_HEIGHT);
+			}
 			writel(0x108, vd->hdmi_iftu_b + IFTU_INT_ENABLE);
 			writel(0, vd->hdmi_iftu_b + IFTU_KICK);
 			writel(0, vd->hdmi_iftu_b + IFTU_INT_STATUS);
 			mb();
 
 			vd->hdmi_last_bank = (readl(vd->hdmi_iftu + IFTU_BANK_LIVE) >> 1) & 1;
+			vd->hdmi_last_bank_b = (readl(vd->hdmi_iftu_b + IFTU_BANK_LIVE) >> 1) & 1;
+			vd->hdmi_alpha_b = 0x100;
+			vd->hdmi_merge_b = 2;
 			spin_unlock_irqrestore(&vd->hdmi_lock, flags);
 		}
 		vd->handover_pending = true;

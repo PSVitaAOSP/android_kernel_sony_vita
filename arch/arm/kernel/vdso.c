@@ -254,15 +254,19 @@ void arm_install_vdso(struct mm_struct *mm, unsigned long addr)
 #ifdef CONFIG_ARCH_VITA
 	if (vita_systimer_phys) {
 		vma = _install_special_mapping(mm, addr, PAGE_SIZE,
-					       VM_READ | VM_IO | VM_PFNMAP,
+					       VM_READ | VM_IO | VM_PFNMAP |
+					       VM_DONTDUMP | VM_DONTEXPAND,
 					       &vita_timer_mapping);
 		if (IS_ERR(vma))
 			return;
 		if (io_remap_pfn_range(vma, addr,
 				       vita_systimer_phys >> PAGE_SHIFT,
 				       PAGE_SIZE,
-				       pgprot_noncached(PAGE_READONLY)))
+				       pgprot_noncached(PAGE_READONLY))) {
+			do_munmap(mm, addr, PAGE_SIZE, NULL);
 			return;
+		}
+		vm_flags_set(vma, VM_SEALED_SYSMAP);
 		addr += PAGE_SIZE;
 	}
 #endif

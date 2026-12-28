@@ -102,9 +102,25 @@ static const char *psp2sgx_fence_timeline_name(struct dma_fence *fence)
 	return "psp2sgx";
 }
 
+static struct kmem_cache *psp2sgx_job_cache;
+static struct kmem_cache *psp2sgx_fence_cache;
+
+static void psp2sgx_fence_free_rcu(struct rcu_head *rcu)
+{
+	struct dma_fence *fence = container_of(rcu, struct dma_fence, rcu);
+
+	kmem_cache_free(psp2sgx_fence_cache, fence);
+}
+
+static void psp2sgx_fence_release(struct dma_fence *fence)
+{
+	call_rcu(&fence->rcu, psp2sgx_fence_free_rcu);
+}
+
 static const struct dma_fence_ops psp2sgx_fence_ops = {
 	.get_driver_name = psp2sgx_fence_driver_name,
 	.get_timeline_name = psp2sgx_fence_timeline_name,
+	.release = psp2sgx_fence_release,
 };
 
 /* ------------------------------------------------------------------ checks */
@@ -1709,7 +1725,7 @@ static struct dma_fence *psp2sgx_run_job(struct drm_sched_job *sched_job)
 	if (unlikely(sched_job->s_fence->finished.error))
 		return NULL;
 
-	fence = kzalloc(sizeof(*fence), GFP_KERNEL);
+	fence = kmem_cache_zalloc(psp2sgx_fence_cache, GFP_KERNEL);
 	if (!fence)
 		return ERR_PTR(-ENOMEM);
 	return mk_run_job(to_job(sched_job), fence);
@@ -1741,7 +1757,7 @@ static void psp2sgx_job_free(struct psp2sgx_job *job)
 	kfree(job->mk_ops);
 	psp2sgx_vm_put(job->vm);
 	put_pid(job->pid);
-	kfree(job);
+	kmem_cache_free(psp2sgx_job_cache, job);
 }
 
 static void psp2sgx_free_job(struct drm_sched_job *sched_job)
@@ -1869,6 +1885,18 @@ int psp2sgx_sched_init(struct psp2sgx_device *sgx)
 
 	int err;
 
+	psp2sgx_job_cache = kmem_cache_create("psp2sgx_job", sizeof(struct psp2sgx_job),
+					      0, SLAB_HWCACHE_ALIGN, NULL);
+	if (!psp2sgx_job_cache)
+		return -ENOMEM;
+	psp2sgx_fence_cache = kmem_cache_create("psp2sgx_fence", sizeof(struct dma_fence),
+						0, SLAB_HWCACHE_ALIGN, NULL);
+	if (!psp2sgx_fence_cache) {
+		kmem_cache_destroy(psp2sgx_job_cache);
+		psp2sgx_job_cache = NULL;
+		return -ENOMEM;
+	}
+
 	sgx->fence_context = dma_fence_context_alloc(1);
 	spin_lock_init(&sgx->fence_lock);
 	err = mk_jobs_init(sgx);
@@ -1889,6 +1917,11 @@ void psp2sgx_sched_fini(struct psp2sgx_device *sgx)
 {
 	drm_sched_fini(&sgx->sched);
 	mk_jobs_fini(sgx);
+	rcu_barrier();
+	kmem_cache_destroy(psp2sgx_fence_cache);
+	kmem_cache_destroy(psp2sgx_job_cache);
+	psp2sgx_fence_cache = NULL;
+	psp2sgx_job_cache = NULL;
 }
 
 /* ------------------------------------------------------------------ submit */
@@ -1963,7 +1996,7 @@ int psp2sgx_ioctl_submit(struct drm_device *drm, void *data,
 	    args->flags & ~(PSP2SGX_SUBMIT_FENCE_FD_IN | PSP2SGX_SUBMIT_FENCE_FD_OUT))
 		return -EINVAL;
 
-	job = kzalloc(sizeof(*job), GFP_KERNEL);
+	job = kmem_cache_zalloc(psp2sgx_job_cache, GFP_KERNEL);
 	if (!job)
 		return -ENOMEM;
 	job->sgx = sgx;

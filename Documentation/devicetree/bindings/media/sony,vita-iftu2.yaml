@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/sony,vita-iftu2.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: PlayStation Vita IFTU2
+
+maintainers:
+  - Willi Ye <williye97@gmail.com>
+
+description: |
+  The image format unit of the PlayStation Vita's SoC that no display scans
+  out, run memory to memory: it converts and scales pictures between YCbCr and
+  RGB layouts for the cameras and the video decoder (VIP), which name it with a
+  sony,iftu2 phandle.
+
+properties:
+  compatible:
+    const: sony,vita-iftu2
+
+  reg:
+    items:
+      - description: IFTU2
+      - description: ScePervasiveReset
+      - description: ScePervasiveGate
+
+  reg-names:
+    items:
+      - const: iftu2
+      - const: reset
+      - const: gate
+
+  interrupts:
+    maxItems: 1
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+
+    image-format@e5040000 {
+        compatible = "sony,vita-iftu2";
+        reg = <0xe5040000 0x1000>, <0xe3101000 0x1000>, <0xe3102000 0x1000>;
+        reg-names = "iftu2", "reset", "gate";
+        interrupts = <GIC_SPI 223 IRQ_TYPE_LEVEL_HIGH>;
+    };

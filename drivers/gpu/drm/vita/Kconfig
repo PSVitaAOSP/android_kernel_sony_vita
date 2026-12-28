@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config DRM_VITA
+	tristate "PlayStation Vita display (OLED head)"
+	depends on DRM && OF && I2C
+	depends on ARM || COMPILE_TEST
+	select BACKLIGHT_CLASS_DEVICE
+	select DRM_BRIDGE_CONNECTOR
+	select DRM_CLIENT_SELECTION
+	select DRM_DISPLAY_HELPER
+	select DRM_KMS_HELPER
+	select DRM_GEM_DMA_HELPER
+	select DRM_MIPI_DSI
+	help
+	  KMS driver for the display of the Sony PlayStation Vita PCH-1000
+	  and DevKit: the DSI0 link, the IFTU0 compositor, the display
+	  clocks and the OLED panel on SPI2, brought up the way the Vita OS
+	  does. Scanout buffers come from a CDRAM memory-region. On the
+	  DevKit, the HDMI head (DSI1, IFTU1) on the ADV7533's adv7511
+	  bridge driver too, hot-pluggable. On the PS TV, which has no
+	  panel, that HDMI head alone.

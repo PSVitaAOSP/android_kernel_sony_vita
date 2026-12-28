@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+comment "Sony media platform drivers"
+
+config VITA_IFTU2
+	tristate
+	depends on ARCH_VITA || COMPILE_TEST
+	depends on OF
+	help
+	  IFTU2, the image format unit no display uses, memory to memory:
+	  the cameras' and the video decoder's conversions to YUV 4:2:0.
+
+config VIDEO_VITA_CAMERA
+	tristate "PlayStation Vita cameras"
+	depends on V4L_PLATFORM_DRIVERS
+	depends on VIDEO_DEV && I2C && OF
+	depends on ARCH_VITA || COMPILE_TEST
+	select VIDEOBUF2_DMA_CONTIG
+	select VITA_IFTU2
+	help
+	  The PlayStation Vita's front and back cameras: the sensors, their
+	  serial receivers and capture engines, with IFTU2 converting each
+	  frame to YUV 4:2:0.
+
+config VITA_MEDIA_BUS
+	tristate
+	depends on ARCH_VITA || COMPILE_TEST
+	help
+	  The media bus's power (Venezia and the VIP), started once for both.
+
+config VITA_VENEZIA
+	tristate "PlayStation Vita Venezia audio decoder"
+	depends on ARCH_VITA || COMPILE_TEST
+	depends on OF && RESET_CONTROLLER
+	depends on DRM_PSP2SGX
+	select FW_LOADER
+	select VITA_MEDIA_BUS
+	help
+	  Venezia, the codec engine's eight MeP cores running Sony's firmware
+	  (vnzimg, not included), decoding MP3 and AAC for /dev/vita-venezia.
+
+config VIDEO_VITA_VIP
+	tristate "PlayStation Vita VIP video decoder"
+	depends on ARCH_VITA || COMPILE_TEST
+	depends on OF && RESET_CONTROLLER
+	depends on DRM_PSP2SGX
+	depends on VIDEO_DEV
+	select FW_LOADER
+	select VITA_MEDIA_BUS
+	select V4L2_MEM2MEM_DEV
+	select VIDEOBUF2_DMA_CONTIG
+	select VIDEOBUF2_VMALLOC
+	select VITA_IFTU2
+	help
+	  The PlayStation Vita's VIP, the video decoder beside Venezia: two
+	  processing units running Sony's firmware (vipimg, not included).

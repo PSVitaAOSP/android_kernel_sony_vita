@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config SND_SOC_VITA
+	tristate "PlayStation Vita audio"
+	depends on ARCH_VITA || COMPILE_TEST
+	depends on HAS_DMA
+	help
+	  The PlayStation Vita's I2S output to its codec, fed by DMAC4.

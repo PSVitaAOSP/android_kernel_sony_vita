@@ -62,6 +62,7 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/scatterlist.h>
 #include <linux/spinlock.h>
 #include <linux/unaligned.h>
@@ -514,29 +515,34 @@ static int ms_run(struct vita_msif *ms, u8 cmd, u32 sector, u16 count)
 	int ret;
 
 	if (ms->last_prog != (int)write) {
-		writew(0, ms->regs + MSIF_SEQ_ADDR_REG);
+		writew_relaxed(0, ms->regs + MSIF_SEQ_ADDR_REG);
 		for (i = 0; i < words; i++)
-			writew(prog[i], ms->regs + MSIF_SEQ_PROG_REG);
+			writew_relaxed(prog[i], ms->regs + MSIF_SEQ_PROG_REG);
 		ms->last_prog = (int)write;
 	}
-	writew(count, ms->regs + MSIF_SEQ_COUNT_REG);
-	writew(write ? MSIF_SEQ_CTRL_WRITE : MSIF_SEQ_CTRL_READ, ms->regs + MSIF_SEQ_CTRL_REG);
-	writel(readl(ms->regs + MSIF_SEQ_MODE_REG) & ~MSIF_SEQ_MODE_CLEAR,
-	       ms->regs + MSIF_SEQ_MODE_REG);
+	writew_relaxed(count, ms->regs + MSIF_SEQ_COUNT_REG);
+	writew_relaxed(write ? MSIF_SEQ_CTRL_WRITE : MSIF_SEQ_CTRL_READ, ms->regs + MSIF_SEQ_CTRL_REG);
+	writel_relaxed(readl_relaxed(ms->regs + MSIF_SEQ_MODE_REG) & ~MSIF_SEQ_MODE_CLEAR,
+		       ms->regs + MSIF_SEQ_MODE_REG);
 	for (i = 0; i < sizeof(param); i++)
-		writeb(param[i], ms->regs + MSIF_SEQ_PARAM_REG);
-	writel(le32_to_cpu(ms->desc[0].addr), ms->regs + MSIF_DMA1_ADDR_REG);
-	writel(le32_to_cpu(ms->desc[0].next), ms->regs + MSIF_DMA1_NEXT_REG);
-	writel(le32_to_cpu(ms->desc[0].flags), ms->regs + MSIF_DMA1_FLAGS_REG);
+		writeb_relaxed(param[i], ms->regs + MSIF_SEQ_PARAM_REG);
+	writel_relaxed(le32_to_cpu(ms->desc[0].addr), ms->regs + MSIF_DMA1_ADDR_REG);
+	writel_relaxed(le32_to_cpu(ms->desc[0].next), ms->regs + MSIF_DMA1_NEXT_REG);
+	writel_relaxed(le32_to_cpu(ms->desc[0].flags), ms->regs + MSIF_DMA1_FLAGS_REG);
 
-	sys = readw(ms->regs + MSIF_SYSTEM_REG);
-	writew(sys | MSIF_SYSTEM_SEQ, ms->regs + MSIF_SYSTEM_REG);
+	sys = readw_relaxed(ms->regs + MSIF_SYSTEM_REG);
+	writew_relaxed(sys | MSIF_SYSTEM_SEQ, ms->regs + MSIF_SYSTEM_REG);
 	reinit_completion(&ms->done);
 	enable_irq(ms->irq);
-	writew(0, ms->regs + MSIF_SEQ_ADDR_REG);
-	writew(readw(ms->regs + MSIF_SEQ_CTRL_REG) | MSIF_SEQ_START, ms->regs + MSIF_SEQ_CTRL_REG);
+	writew_relaxed(0, ms->regs + MSIF_SEQ_ADDR_REG);
+	/* Single barrier flushes DMA descriptors and sequencer setup before START. */
+	writew(readw_relaxed(ms->regs + MSIF_SEQ_CTRL_REG) | MSIF_SEQ_START,
+	       ms->regs + MSIF_SEQ_CTRL_REG);
 	done = wait_for_completion_timeout(&ms->done, msecs_to_jiffies(MSIF_SEQ_TIMEOUT_MS));
-	disable_irq(ms->irq);
+	if (done)
+		disable_irq_nosync(ms->irq);
+	else
+		disable_irq(ms->irq);
 	result = readw(ms->regs + MSIF_SEQ_RESULT_REG);
 	ret = done ? ms_result(ms, result) : -ETIMEDOUT;
 	if (ret) {
@@ -1152,6 +1158,34 @@ static void vita_msif_remove(struct platform_device *pdev)
 	flush_workqueue(ms->wq);
 }
 
+static int vita_msif_suspend(struct device *dev)
+{
+	struct vita_msif *ms = dev_get_drvdata(dev);
+	unsigned int i;
+
+	for (i = 0; i < ms->nr_disks; i++)
+		blk_mq_quiesce_queue(ms->disks[i].disk->queue);
+	flush_workqueue(ms->wq);
+	return 0;
+}
+
+static int vita_msif_resume(struct device *dev)
+{
+	struct vita_msif *ms = dev_get_drvdata(dev);
+	unsigned int i;
+
+	mutex_lock(&ms->lock);
+	ms->last_prog = -1;
+	mutex_unlock(&ms->lock);
+
+	for (i = 0; i < ms->nr_disks; i++)
+		blk_mq_unquiesce_queue(ms->disks[i].disk->queue);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(vita_msif_pm_ops,
+				vita_msif_suspend, vita_msif_resume);
+
 static const struct of_device_id vita_msif_of_match[] = {
 	{ .compatible = "vita,msif" },
 	{ }
@@ -1162,6 +1196,7 @@ static struct platform_driver vita_msif_driver = {
 	.driver = {
 		.name = "vita-msif",
 		.of_match_table = vita_msif_of_match,
+		.pm = pm_sleep_ptr(&vita_msif_pm_ops),
 	},
 	.probe = vita_msif_probe,
 	.remove = vita_msif_remove,

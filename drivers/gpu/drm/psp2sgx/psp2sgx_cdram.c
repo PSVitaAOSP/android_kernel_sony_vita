@@ -66,6 +66,13 @@ module_param(zero_cdram, bool, 0644);
 MODULE_PARM_DESC(zero_cdram, "Zero CDRAM BOs on creation (default: false for performance)");
 
 #define CDRAM_CLEAR_CHUNK	SZ_1M	/* mapped at a time to zero an object */
+/*
+ * Top zone of CDRAM reserved for permanent GPU/display allocations (~16.25 MiB
+ * SGX PB + ~3.5 MiB HDMI scanout) plus ~32 MiB of contiguous unfragmented room
+ * for vita-vip (H.264 decoder DPB, 1 MiB aligned) and strict PSP2SGX_BO_CDRAM
+ * DMA buffers. Regular GL BOs stay below this zone and spill cleanly to shmem.
+ */
+#define CDRAM_TOP_RESERVE	(52u << 20)
 
 /* the device whose region psp2sgx_cdram_alloc() serves other drivers from */
 static struct psp2sgx_device *cdram_owner;
@@ -211,7 +218,8 @@ int psp2sgx_cdram_reserve(struct psp2sgx_device *sgx, size_t size, size_t align,
 	size = PAGE_ALIGN(size);
 	mutex_lock(&c->lock);
 	err = drm_mm_insert_node_generic(&c->mm, node, size, max_t(size_t, align, PAGE_SIZE), 0,
-					 size >= 0x100000 ? DRM_MM_INSERT_HIGH : DRM_MM_INSERT_LOW);
+					 (size >= SZ_2M || align >= SZ_1M) ?
+					 DRM_MM_INSERT_HIGH : DRM_MM_INSERT_LOW);
 	if (!err) {
 		c->used += size;
 		c->peak = max(c->peak, c->used);
@@ -440,15 +448,18 @@ const struct drm_gem_object_funcs psp2sgx_cdram_funcs = {
 };
 
 /*
- * A zeroed CDRAM object of size bytes (rounded up to pages), or
- * ERR_PTR(-ENOMEM) when the region has no room.
+ * A CDRAM object of size bytes (rounded up to pages), or ERR_PTR(-ENOMEM)
+ * when the region has no room. Non-strict (general GL) allocations stay out
+ * of the top CDRAM_TOP_RESERVE zone so vita-vip and scanout always have a
+ * clean contiguous region, spilling gracefully to shmem once the GL zone fills.
  */
 struct drm_gem_object *psp2sgx_cdram_create(struct psp2sgx_device *sgx,
-					    size_t size)
+					    size_t size, bool strict)
 {
 	struct psp2sgx_cdram *c = &sgx->cdram;
 	struct psp2sgx_cdram_bo *cbo;
 	struct drm_gem_object *obj;
+	u64 gl_end;
 	int err;
 
 	if (!c->size)
@@ -458,21 +469,35 @@ struct drm_gem_object *psp2sgx_cdram_create(struct psp2sgx_device *sgx,
 	if (!cbo)
 		return ERR_PTR(-ENOMEM);
 
+	gl_end = c->base + (c->size > CDRAM_TOP_RESERVE ?
+			    c->size - CDRAM_TOP_RESERVE : c->size / 2);
+
 	mutex_lock(&c->lock);
-	err = drm_mm_insert_node_generic(&c->mm, &cbo->node, size, PAGE_SIZE, 0,
-					 size >= 0x100000 ? DRM_MM_INSERT_HIGH : DRM_MM_INSERT_LOW);
+	if (strict) {
+		/* Keep 1-2 MiB scanout/video buffers at the low end first so
+		 * they don't fragment the top contiguous zone used by vita-vip. */
+		err = drm_mm_insert_node_generic(&c->mm, &cbo->node, size, PAGE_SIZE, 0,
+						 size >= SZ_4M ? DRM_MM_INSERT_HIGH :
+								 DRM_MM_INSERT_LOW);
+	} else {
+		err = drm_mm_insert_node_in_range(&c->mm, &cbo->node, size, PAGE_SIZE, 0,
+						  c->base, gl_end,
+						  size >= SZ_1M ? DRM_MM_INSERT_HIGH :
+								  DRM_MM_INSERT_LOW);
+	}
 	if (!err) {
 		c->used += size;
 		c->peak = max(c->peak, c->used);
 		c->objects++;
-	} else {
+	} else if (strict) {
 		c->full++;
 	}
 	mutex_unlock(&c->lock);
 	if (err) {
 		kfree(cbo);
-		dev_warn_ratelimited(sgx->dev, "CDRAM full: no room for %zu KiB\n",
-				     size >> 10);
+		if (strict)
+			dev_warn_ratelimited(sgx->dev, "CDRAM full: no room for %zu KiB\n",
+					     size >> 10);
 		return ERR_PTR(-ENOMEM);
 	}
 

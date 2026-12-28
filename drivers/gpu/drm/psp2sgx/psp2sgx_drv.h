@@ -181,6 +181,8 @@ struct psp2sgx_device {
 	struct psp2sgx_mk_op *build_ops;
 	struct psp2sgx_mk_shape *mk_slot_shape[SGX_MK_JOBS_MAX];	/* diagnostics */
 	struct psp2sgx_mk_shape *mk_slot_shape3[SGX_MK_JOBS_MAX];	/* diagnostics */
+	struct psp2sgx_mk_shape *last_ta_shape;
+	struct psp2sgx_mk_shape *last_3d_shape;
 
 	struct drm_gpu_scheduler sched;
 	u64 fence_context;

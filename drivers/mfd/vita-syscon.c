@@ -10,6 +10,10 @@
 #include <linux/mfd/core.h>
 #include <linux/mfd/vita-syscon.h>
 
+static unsigned long busy_retries;
+module_param(busy_retries, ulong, 0444);
+MODULE_PARM_DESC(busy_retries, "Count of Syscon 0x80/0x81 busy retry replies");
+
 static const struct mfd_cell vita_syscon_devs[] = {
 	{
 		.name = "vita-syscon-ts",
@@ -112,6 +116,8 @@ static int vita_syscon_transfer(struct vita_syscon *syscon, u8 *tx, void *rx, in
 		if (ret < 0)
 			goto out;
 		res = ((u8 *)rx)[SYSCON_RX_RESULT];
+		if (res == 0x80 || res == 0x81)
+			busy_retries++;
 	} while (res == 0x80 || res == 0x81);
 
 	/* every reply carries the status byte, as SceSyscon watches it */

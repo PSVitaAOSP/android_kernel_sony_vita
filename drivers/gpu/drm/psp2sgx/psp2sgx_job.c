@@ -643,6 +643,7 @@ struct psp2sgx_mk_shape {
 	struct hlist_node node;
 	u32 hash, nops;
 	struct psp2sgx_mk_op *ops;	/* the values it was compiled with */
+	u32 *key;			/* packed (op, reg, mask) triples for mk_same */
 	unsigned long *var;		/* the ops whose values come from the data slot */
 	u16 var_idx[SGX_MK_DATA_WORDS];	/* precomputed variable op indices (value_plan) */
 	u16 *const_idx;			/* remaining non-var WRITE/SV_WRITE indices */
@@ -1360,6 +1361,14 @@ static bool mk_same(const struct psp2sgx_mk_shape *s, const struct psp2sgx_mk_op
 
 	if (s->nops != n || s->stream != stream)
 		return false;
+	if (s->key) {
+		const u32 *k = s->key;
+
+		for (i = 0; i < n; i++, k += 3)
+			if (k[0] != ops[i].op || k[1] != ops[i].reg || k[2] != ops[i].mask)
+				return false;
+		return true;
+	}
 	for (i = 0; i < n; i++)
 		if (s->ops[i].op != ops[i].op || s->ops[i].reg != ops[i].reg ||
 		    s->ops[i].mask != ops[i].mask)
@@ -1376,11 +1385,14 @@ static void mk_shapes_free(struct psp2sgx_device *sgx)
 	hash_for_each_safe(sgx->mk_shapes, bkt, tmp, s, node) {
 		hash_del(&s->node);
 		kvfree(s->ops);
+		kvfree(s->key);
 		kfree(s->const_idx);
 		bitmap_free(s->var);
 		kfree(s);
 	}
 	sgx->mk_nshapes = 0;
+	sgx->last_ta_shape = NULL;
+	sgx->last_3d_shape = NULL;
 	memset(sgx->mk_slot_shape, 0, sizeof(sgx->mk_slot_shape));
 	memset(sgx->mk_slot_shape3, 0, sizeof(sgx->mk_slot_shape3));
 }
@@ -1423,45 +1435,60 @@ static void mk_shape_build_const_idx(struct psp2sgx_mk_shape *s)
  * shape was compiled with becomes variable.  *compile: the shape needs
  * (new) code.
  */
+static struct psp2sgx_mk_shape *mk_shape_hit(struct psp2sgx_device *sgx,
+					    struct psp2sgx_mk_shape *s,
+					    const struct psp2sgx_mk_op *ops, u32 n,
+					    bool *compile)
+{
+	bool promoted = false;
+	u32 i;
+
+	if (s->nconst != U16_MAX) {
+		for (i = 0; i < s->nconst; i++) {
+			u32 idx = s->const_idx[i];
+
+			if (ops[idx].value != s->ops[idx].value) {
+				set_bit(idx, s->var);
+				s->compiled = false;
+				promoted = true;
+				*compile = true;
+			}
+		}
+	} else {
+		for (i = 0; i < n; i++)
+			if ((ops[i].op == SGX_MK_OP_WRITE ||
+			     ops[i].op == SGX_MK_OP_SV_WRITE) &&
+			    !test_bit(i, s->var) && ops[i].value != s->ops[i].value) {
+				set_bit(i, s->var);
+				s->compiled = false;
+				promoted = true;
+				*compile = true;
+			}
+	}
+	if (promoted)
+		mk_shape_build_const_idx(s);
+	if (!s->compiled || s->generation != sgx->mk_generation)
+		*compile = true;
+	return s;
+}
+
 static struct psp2sgx_mk_shape *mk_shape_hashed(struct psp2sgx_device *sgx,
 						const struct psp2sgx_mk_op *ops, u32 n,
 						u8 stream, u32 h, bool *compile)
 {
+	struct psp2sgx_mk_shape **last = (stream == SGX_MK_STREAM_3D) ?
+		&sgx->last_3d_shape : &sgx->last_ta_shape;
+	struct psp2sgx_mk_shape *s = *last;
 	u32 i;
-	struct psp2sgx_mk_shape *s;
+
+	if (s && s->hash == h && mk_same(s, ops, n, stream))
+		return mk_shape_hit(sgx, s, ops, n, compile);
 
 	hash_for_each_possible(sgx->mk_shapes, s, node, h) {
-		bool promoted = false;
-
 		if (s->hash != h || !mk_same(s, ops, n, stream))
 			continue;
-		if (s->nconst != U16_MAX) {
-			for (i = 0; i < s->nconst; i++) {
-				u32 idx = s->const_idx[i];
-
-				if (ops[idx].value != s->ops[idx].value) {
-					set_bit(idx, s->var);
-					s->compiled = false;
-					promoted = true;
-					*compile = true;
-				}
-			}
-		} else {
-			for (i = 0; i < n; i++)
-				if ((ops[i].op == SGX_MK_OP_WRITE ||
-				     ops[i].op == SGX_MK_OP_SV_WRITE) &&
-				    !test_bit(i, s->var) && ops[i].value != s->ops[i].value) {
-					set_bit(i, s->var);
-					s->compiled = false;
-					promoted = true;
-					*compile = true;
-				}
-		}
-		if (promoted)
-			mk_shape_build_const_idx(s);
-		if (!s->compiled || s->generation != sgx->mk_generation)
-			*compile = true;
-		return s;
+		*last = s;
+		return mk_shape_hit(sgx, s, ops, n, compile);
 	}
 	if (sgx->mk_nshapes >= MK_SHAPES_MAX)
 		mk_shapes_free(sgx);
@@ -1469,12 +1496,21 @@ static struct psp2sgx_mk_shape *mk_shape_hashed(struct psp2sgx_device *sgx,
 	if (!s)
 		return NULL;
 	s->ops = kvmemdup(ops, n * sizeof(*ops), GFP_KERNEL);
+	s->key = kvmalloc_array(n * 3, sizeof(u32), GFP_KERNEL);
 	s->var = bitmap_zalloc(n, GFP_KERNEL);
 	if (!s->ops || !s->var) {
 		kvfree(s->ops);
+		kvfree(s->key);
 		bitmap_free(s->var);
 		kfree(s);
 		return NULL;
+	}
+	if (s->key) {
+		for (i = 0; i < n; i++) {
+			s->key[i * 3 + 0] = ops[i].op;
+			s->key[i * 3 + 1] = ops[i].reg;
+			s->key[i * 3 + 2] = ops[i].mask;
+		}
 	}
 	s->hash = h;
 	s->nops = n;
@@ -1482,6 +1518,7 @@ static struct psp2sgx_mk_shape *mk_shape_hashed(struct psp2sgx_device *sgx,
 	mk_shape_build_const_idx(s);
 	hash_add(sgx->mk_shapes, &s->node, h);
 	sgx->mk_nshapes++;
+	*last = s;
 	*compile = true;
 	return s;
 }

@@ -633,6 +633,8 @@ static void vita_iftu_set_csc(void __iomem *p, const u32 *csc1, const u32 *csc2)
 		writel(csc2[6 + i], p + 0x138 + 4 * i);
 	for (i = 0; i < 4; i++)
 		writel(csc2[2 + i], p + 0x15c + 4 * i);
+	/* Ensure CSC is enabled even after a cold bring-up or standby reset */
+	writel(1, p + 0x100);
 	mb();
 }
 
@@ -768,8 +770,16 @@ static void vita_iftu_flip_bank(void __iomem *p, void __iomem *ctl, int plane, i
 	b = p + IFTU_BANK(bank);
 
 	if (!s || !s->paddr[0]) {
+		writel(IFTU_OUT_FORMAT, b + BANK_OUT_FORMAT);
 		vita_iftu_blank_bank_sized(b, blank_w, blank_h);
 	} else {
+		/*
+		 * Silicon-verified on IFTU0: BGRX8888_MULT (0x2000) bypasses both
+		 * CSC1 and CSC2 for planar YUV420 input, producing wrong colors.
+		 * Non-MULT BGRX8888 (0x10) enables CSC1 (0x104..0x12c) for YUV420.
+		 */
+		writel(s->format == IFTU_FMT_YCBCR420 ? IFTU_FMT_RGBA : IFTU_OUT_FORMAT,
+		       b + BANK_OUT_FORMAT);
 		writel(s->format, b + BANK_FORMAT);
 		writel(s->width, b + BANK_WIDTH);
 		writel(s->height, b + BANK_HEIGHT);
@@ -1440,7 +1450,8 @@ static void vita_head_enable(struct vita_display *vd)
 	vita_dsi_enable_head(vd);
 
 	spin_lock_irqsave(&vd->iftu_lock, flags);
-	vita_iftu_plane_regs(vd->iftu[PLANE_A], oled_csc1, oled_csc2, 0xff, OLED_WIDTH,
+	/* RGB uses CSC2 only; Plane A CSC1 uses BT.709 limited-range (hdmi_csc1) for YUV420 */
+	vita_iftu_plane_regs(vd->iftu[PLANE_A], hdmi_csc1, oled_csc2, 0xff, OLED_WIDTH,
 			     OLED_HEIGHT);
 	writel(0, vd->iftuc + IFTUC_SELECT(PLANE_A));
 	writel(0, vd->iftuc + IFTUC_CONTROL);
@@ -1599,8 +1610,8 @@ static irqreturn_t vita_dsi_irq(int irq, void *arg)
 		return IRQ_NONE;
 	writel(status, vd->dsi + DSI_INT_STATUS);
 	readl(vd->dsi + DSI_INT_STATUS);
-	if (status & ~DSI_INT_VBLANK)
-		drm_info_once(&vd->drm, "dsi0 non-vblank irq status=%#x\n", status);
+	if (!(status & DSI_INT_VBLANK))
+		dev_info_ratelimited(vd->drm.dev, "dsi0 pure non-vblank irq status=%#x\n", status);
 	if (status & DSI_INT_VBLANK) {
 		writel(vd->lcd ? LCD_VTOTAL : OLED_VTOTAL, vd->dsi + DSI_VTOTAL);
 		drm_crtc_handle_vblank(&vd->crtc);
@@ -2017,7 +2028,7 @@ static int vita_crtc_enable_vblank(struct drm_crtc *crtc)
 {
 	struct vita_display *vd = to_vd(crtc->dev);
 
-	writel(DSI_INT_VBLANK, vd->dsi + DSI_INT_STATUS);
+	writel(readl(vd->dsi + DSI_INT_STATUS), vd->dsi + DSI_INT_STATUS);
 	readl(vd->dsi + DSI_INT_STATUS);
 	writel(DSI_INT_VBLANK, vd->dsi + DSI_INT_ENABLE);
 	return 0;
@@ -2301,7 +2312,7 @@ static int vita_tv_enable_vblank(struct drm_crtc *crtc)
 {
 	struct vita_display *vd = to_vd(crtc->dev);
 
-	writel(DSI_INT_VBLANK, vd->hdmi_dsi + DSI_INT_STATUS);
+	writel(readl(vd->hdmi_dsi + DSI_INT_STATUS), vd->hdmi_dsi + DSI_INT_STATUS);
 	readl(vd->hdmi_dsi + DSI_INT_STATUS);
 	writel(DSI_INT_VBLANK, vd->hdmi_dsi + DSI_INT_ENABLE);
 	return 0;
@@ -2836,7 +2847,8 @@ static int vita_display_take_over(struct vita_display *vd)
 		 * preserving Plane A's active scanout.
 		 */
 		spin_lock_irqsave(&vd->iftu_lock, flags);
-		vita_iftu_set_csc(vd->iftu[PLANE_A], oled_csc1, oled_csc2);
+		/* RGB uses CSC2 only; Plane A CSC1 uses BT.709 limited-range (hdmi_csc1) for YUV420 */
+		vita_iftu_set_csc(vd->iftu[PLANE_A], hdmi_csc1, oled_csc2);
 		vita_iftu_set_alpha(vd->iftu[PLANE_A], 0xff);
 		writel(0x108, vd->iftu[PLANE_A] + IFTU_INT_ENABLE);
 		writel(0, vd->iftu[PLANE_A] + IFTU_KICK);

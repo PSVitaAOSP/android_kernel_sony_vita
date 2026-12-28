@@ -526,8 +526,10 @@ static int vnz_start(struct vita_venezia *vnz)
 		return ret;
 	reset_control_assert(vnz->reset);
 	ret = vnz_load(vnz);
-	if (ret)
+	if (ret) {
+		vnz_free_image(vnz);
 		return ret;
+	}
 
 	writel(BASECLK_VENEZIA_111MHZ, vnz->baseclk + BASECLK_VENEZIA);
 	writel(readl(vnz->gate + GATE_VENEZIA) | 1, vnz->gate + GATE_VENEZIA);

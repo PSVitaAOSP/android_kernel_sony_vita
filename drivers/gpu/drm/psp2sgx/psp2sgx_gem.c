@@ -115,20 +115,20 @@ int psp2sgx_bo_map_get(struct psp2sgx_bo *bo, struct psp2sgx_vm *vm, u32 *va)
 					  heap_range[bo->heap].start,
 					  heap_range[bo->heap].end,
 					  DRM_MM_INSERT_BEST);
+	if (err == -ENOSPC && vm->free_va_count) {
+		psp2sgx_vm_flush_quarantine(vm);
+		err = drm_mm_insert_node_in_range(&vm->mm, &m->node, obj->size,
+						  va_align, 0,
+						  heap_range[bo->heap].start,
+						  heap_range[bo->heap].end,
+						  DRM_MM_INSERT_BEST);
+	}
 	if (err == -ENOSPC && va_align > SGX_MMU_PAGE_SIZE)
 		err = drm_mm_insert_node_in_range(&vm->mm, &m->node, obj->size,
 						  SGX_MMU_PAGE_SIZE, 0,
 						  heap_range[bo->heap].start,
 						  heap_range[bo->heap].end,
 						  DRM_MM_INSERT_BEST);
-	if (err == -ENOSPC && vm->free_va_count) {
-		psp2sgx_vm_flush_quarantine(vm);
-		err = drm_mm_insert_node_in_range(&vm->mm, &m->node, obj->size,
-						  SGX_MMU_PAGE_SIZE, 0,
-						  heap_range[bo->heap].start,
-						  heap_range[bo->heap].end,
-						  DRM_MM_INSERT_BEST);
-	}
 	if (!err) {
 		if (sgt)
 			err = psp2sgx_vm_map_sgt(vm, m->node.start, sgt,

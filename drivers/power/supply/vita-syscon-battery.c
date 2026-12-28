@@ -15,8 +15,10 @@
  * unplugged would shut it down.
  */
 
+#include <linux/jiffies.h>
 #include <linux/mfd/vita-syscon.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
@@ -41,6 +43,10 @@ struct vita_battery {
 	struct vita_syscon *syscon;
 	struct power_supply *battery, *mains;
 	struct notifier_block nb;
+	struct mutex status_lock;
+	unsigned long status_expires;
+	bool status_valid;
+	bool cached_present, cached_online, cached_charging;
 };
 
 /*
@@ -79,14 +85,30 @@ static int vita_battery_status(struct vita_battery *vb, bool *present, bool *onl
 	u8 mode;
 	int ret;
 
+	mutex_lock(&vb->status_lock);
+	if (vb->status_valid && time_before(jiffies, vb->status_expires)) {
+		*present = vb->cached_present;
+		*online = vb->cached_online;
+		*charging = vb->cached_charging;
+		mutex_unlock(&vb->status_lock);
+		return 0;
+	}
 	ret = vita_battery_read(vb, CMD_STATUS, 2, &status, &mode);
-	if (ret)
+	if (ret) {
+		mutex_unlock(&vb->status_lock);
 		return ret;
+	}
 	*present = status & STATUS_BATTERY;
 	if ((vb->syscon->hardware_info & 0xff0000) == HW_IGNORE_BATTERY)
 		*present = false;
 	*online = mode & SYSCON_MODE_POWER_ONLINE;
 	*charging = *online && (status & STATUS_CHARGING);
+	vb->cached_present = *present;
+	vb->cached_online = *online;
+	vb->cached_charging = *charging;
+	vb->status_expires = jiffies + 2 * HZ;
+	vb->status_valid = true;
+	mutex_unlock(&vb->status_lock);
 	return 0;
 }
 
@@ -207,6 +229,9 @@ static int vita_battery_mode_changed(struct notifier_block *nb, unsigned long mo
 {
 	struct vita_battery *vb = container_of(nb, struct vita_battery, nb);
 
+	mutex_lock(&vb->status_lock);
+	vb->status_valid = false;
+	mutex_unlock(&vb->status_lock);
 	power_supply_changed(vb->mains);
 	if (vb->battery)
 		power_supply_changed(vb->battery);
@@ -233,6 +258,7 @@ static int vita_battery_probe(struct platform_device *pdev)
 	if (!vb)
 		return -ENOMEM;
 	vb->dev = dev;
+	mutex_init(&vb->status_lock);
 	vb->syscon = dev_get_drvdata(dev->parent);
 	if (vb->syscon->baryon_version < BARYON_GAUGE_CMDS)
 		return dev_err_probe(dev, -ENODEV, "Syscon 0x%x predates the 0x09xx battery commands\n",

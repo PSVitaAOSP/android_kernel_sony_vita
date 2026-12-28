@@ -1599,6 +1599,8 @@ static irqreturn_t vita_dsi_irq(int irq, void *arg)
 		return IRQ_NONE;
 	writel(status, vd->dsi + DSI_INT_STATUS);
 	readl(vd->dsi + DSI_INT_STATUS);
+	if (status & ~DSI_INT_VBLANK)
+		drm_info_once(&vd->drm, "dsi0 non-vblank irq status=%#x\n", status);
 	if (status & DSI_INT_VBLANK) {
 		writel(vd->lcd ? LCD_VTOTAL : OLED_VTOTAL, vd->dsi + DSI_VTOTAL);
 		drm_crtc_handle_vblank(&vd->crtc);
@@ -2016,6 +2018,7 @@ static int vita_crtc_enable_vblank(struct drm_crtc *crtc)
 	struct vita_display *vd = to_vd(crtc->dev);
 
 	writel(DSI_INT_VBLANK, vd->dsi + DSI_INT_STATUS);
+	readl(vd->dsi + DSI_INT_STATUS);
 	writel(DSI_INT_VBLANK, vd->dsi + DSI_INT_ENABLE);
 	return 0;
 }
@@ -2299,6 +2302,7 @@ static int vita_tv_enable_vblank(struct drm_crtc *crtc)
 	struct vita_display *vd = to_vd(crtc->dev);
 
 	writel(DSI_INT_VBLANK, vd->hdmi_dsi + DSI_INT_STATUS);
+	readl(vd->hdmi_dsi + DSI_INT_STATUS);
 	writel(DSI_INT_VBLANK, vd->hdmi_dsi + DSI_INT_ENABLE);
 	return 0;
 }

@@ -120,6 +120,31 @@ static const char *psp2sgx_fence_timeline_name(struct dma_fence *fence)
 
 static struct kmem_cache *psp2sgx_job_cache;
 static struct kmem_cache *psp2sgx_fence_cache;
+static struct kmem_cache *psp2sgx_mk_ops_cache;
+
+#define MK_OPS_SLAB_COUNT	256u
+
+static struct psp2sgx_mk_op *mk_ops_dup(const struct psp2sgx_mk_op *ops, u32 n)
+{
+	if (n <= MK_OPS_SLAB_COUNT) {
+		struct psp2sgx_mk_op *buf = kmem_cache_alloc(psp2sgx_mk_ops_cache, GFP_KERNEL);
+
+		if (buf)
+			memcpy(buf, ops, n * sizeof(*ops));
+		return buf;
+	}
+	return kmemdup_array(ops, n, sizeof(*ops), GFP_KERNEL);
+}
+
+static void mk_ops_free(struct psp2sgx_mk_op *ops, u32 n)
+{
+	if (!ops)
+		return;
+	if (n <= MK_OPS_SLAB_COUNT)
+		kmem_cache_free(psp2sgx_mk_ops_cache, ops);
+	else
+		kfree(ops);
+}
 
 static void psp2sgx_fence_free_rcu(struct rcu_head *rcu)
 {
@@ -620,7 +645,8 @@ struct psp2sgx_mk_shape {
 	struct psp2sgx_mk_op *ops;	/* the values it was compiled with */
 	unsigned long *var;		/* the ops whose values come from the data slot */
 	u16 var_idx[SGX_MK_DATA_WORDS];	/* precomputed variable op indices (value_plan) */
-	u16 nvar;
+	u16 *const_idx;			/* remaining non-var WRITE/SV_WRITE indices */
+	u16 nvar, nconst;		/* nconst == U16_MAX: fallback full scan */
 	u32 entry, generation;
 	u8 stream;
 	bool compiled;
@@ -1255,7 +1281,7 @@ static int mk_body_split(struct psp2sgx_job *job)
 				job->mk_ta_slot_idx[job->mk_ta_nr_slots++] = (u16)i;
 			}
 		}
-		job->mk_ta_ops = kmemdup_array(m.ops, m.n, sizeof(*m.ops), GFP_KERNEL);
+		job->mk_ta_ops = mk_ops_dup(m.ops, m.n);
 		if (!job->mk_ta_ops)
 			return -ENOMEM;
 		job->mk_ta_nops = m.n;
@@ -1301,7 +1327,7 @@ static int mk_body_split(struct psp2sgx_job *job)
 		mk_add(&m, SGX_MK_OP_DONE, 0, 0, 0);
 		mk_add(&m, SGX_MK_OP_COUNT, SGX_MK_3D_DONE, 0, 0);
 		if (m.err || m.n >= U16_MAX) {
-			kfree(job->mk_ta_ops);
+			mk_ops_free(job->mk_ta_ops, job->mk_ta_nops);
 			job->mk_ta_ops = NULL;
 			job->mk_ta_nops = 0;
 			return 0;
@@ -1314,9 +1340,9 @@ static int mk_body_split(struct psp2sgx_job *job)
 				break;
 			}
 		}
-		job->mk_3d_ops = kmemdup_array(m.ops, m.n, sizeof(*m.ops), GFP_KERNEL);
+		job->mk_3d_ops = mk_ops_dup(m.ops, m.n);
 		if (!job->mk_3d_ops) {
-			kfree(job->mk_ta_ops);
+			mk_ops_free(job->mk_ta_ops, job->mk_ta_nops);
 			job->mk_ta_ops = NULL;
 			job->mk_ta_nops = 0;
 			return -ENOMEM;
@@ -1350,12 +1376,46 @@ static void mk_shapes_free(struct psp2sgx_device *sgx)
 	hash_for_each_safe(sgx->mk_shapes, bkt, tmp, s, node) {
 		hash_del(&s->node);
 		kvfree(s->ops);
+		kfree(s->const_idx);
 		bitmap_free(s->var);
 		kfree(s);
 	}
 	sgx->mk_nshapes = 0;
 	memset(sgx->mk_slot_shape, 0, sizeof(sgx->mk_slot_shape));
 	memset(sgx->mk_slot_shape3, 0, sizeof(sgx->mk_slot_shape3));
+}
+
+static void mk_shape_build_const_idx(struct psp2sgx_mk_shape *s)
+{
+	u32 i, cnt = 0;
+	u16 *buf;
+
+	kfree(s->const_idx);
+	s->const_idx = NULL;
+	for (i = 0; i < s->nops; i++)
+		if ((s->ops[i].op == SGX_MK_OP_WRITE || s->ops[i].op == SGX_MK_OP_SV_WRITE) &&
+		    !test_bit(i, s->var))
+			cnt++;
+	if (!cnt) {
+		s->nconst = 0;
+		return;
+	}
+	if (cnt >= U16_MAX) {
+		s->nconst = U16_MAX;
+		return;
+	}
+	buf = kmalloc_array(cnt, sizeof(*buf), GFP_KERNEL);
+	if (!buf) {
+		s->nconst = U16_MAX;
+		return;
+	}
+	cnt = 0;
+	for (i = 0; i < s->nops; i++)
+		if ((s->ops[i].op == SGX_MK_OP_WRITE || s->ops[i].op == SGX_MK_OP_SV_WRITE) &&
+		    !test_bit(i, s->var))
+			buf[cnt++] = (u16)i;
+	s->const_idx = buf;
+	s->nconst = (u16)cnt;
 }
 
 /*
@@ -1371,15 +1431,34 @@ static struct psp2sgx_mk_shape *mk_shape_hashed(struct psp2sgx_device *sgx,
 	struct psp2sgx_mk_shape *s;
 
 	hash_for_each_possible(sgx->mk_shapes, s, node, h) {
+		bool promoted = false;
+
 		if (s->hash != h || !mk_same(s, ops, n, stream))
 			continue;
-		for (i = 0; i < n; i++)
-			if ((ops[i].op == SGX_MK_OP_WRITE || ops[i].op == SGX_MK_OP_SV_WRITE) &&
-			    !test_bit(i, s->var) && ops[i].value != s->ops[i].value) {
-				set_bit(i, s->var);
-				s->compiled = false;
-				*compile = true;
+		if (s->nconst != U16_MAX) {
+			for (i = 0; i < s->nconst; i++) {
+				u32 idx = s->const_idx[i];
+
+				if (ops[idx].value != s->ops[idx].value) {
+					set_bit(idx, s->var);
+					s->compiled = false;
+					promoted = true;
+					*compile = true;
+				}
 			}
+		} else {
+			for (i = 0; i < n; i++)
+				if ((ops[i].op == SGX_MK_OP_WRITE ||
+				     ops[i].op == SGX_MK_OP_SV_WRITE) &&
+				    !test_bit(i, s->var) && ops[i].value != s->ops[i].value) {
+					set_bit(i, s->var);
+					s->compiled = false;
+					promoted = true;
+					*compile = true;
+				}
+		}
+		if (promoted)
+			mk_shape_build_const_idx(s);
 		if (!s->compiled || s->generation != sgx->mk_generation)
 			*compile = true;
 		return s;
@@ -1400,6 +1479,7 @@ static struct psp2sgx_mk_shape *mk_shape_hashed(struct psp2sgx_device *sgx,
 	s->hash = h;
 	s->nops = n;
 	s->stream = stream;
+	mk_shape_build_const_idx(s);
 	hash_add(sgx->mk_shapes, &s->node, h);
 	sgx->mk_nshapes++;
 	*compile = true;
@@ -2376,8 +2456,8 @@ static void psp2sgx_job_free(struct psp2sgx_job *job)
 	psp2sgx_job_put_bos(job);
 	dma_fence_put(job->done);
 	kfree(job->mk_ops);
-	kfree(job->mk_ta_ops);
-	kfree(job->mk_3d_ops);
+	mk_ops_free(job->mk_ta_ops, job->mk_ta_nops);
+	mk_ops_free(job->mk_3d_ops, job->mk_3d_nops);
 	psp2sgx_vm_put(job->vm);
 	put_pid(job->pid);
 	kmem_cache_free(psp2sgx_job_cache, job);
@@ -2579,13 +2659,25 @@ int psp2sgx_sched_init(struct psp2sgx_device *sgx)
 		psp2sgx_job_cache = NULL;
 		return -ENOMEM;
 	}
+	psp2sgx_mk_ops_cache = kmem_cache_create("psp2sgx_mk_ops",
+						 MK_OPS_SLAB_COUNT * sizeof(struct psp2sgx_mk_op),
+						 0, SLAB_HWCACHE_ALIGN, NULL);
+	if (!psp2sgx_mk_ops_cache) {
+		kmem_cache_destroy(psp2sgx_fence_cache);
+		kmem_cache_destroy(psp2sgx_job_cache);
+		psp2sgx_fence_cache = NULL;
+		psp2sgx_job_cache = NULL;
+		return -ENOMEM;
+	}
 
 	sgx->fence_context = dma_fence_context_alloc(1);
 	spin_lock_init(&sgx->fence_lock);
 	err = mk_jobs_init(sgx);
 	if (err) {
+		kmem_cache_destroy(psp2sgx_mk_ops_cache);
 		kmem_cache_destroy(psp2sgx_fence_cache);
 		kmem_cache_destroy(psp2sgx_job_cache);
+		psp2sgx_mk_ops_cache = NULL;
 		psp2sgx_fence_cache = NULL;
 		psp2sgx_job_cache = NULL;
 		return err;
@@ -2593,8 +2685,10 @@ int psp2sgx_sched_init(struct psp2sgx_device *sgx)
 	err = drm_sched_init(&sgx->sched, &args);
 	if (err) {
 		mk_jobs_fini(sgx);
+		kmem_cache_destroy(psp2sgx_mk_ops_cache);
 		kmem_cache_destroy(psp2sgx_fence_cache);
 		kmem_cache_destroy(psp2sgx_job_cache);
+		psp2sgx_mk_ops_cache = NULL;
 		psp2sgx_fence_cache = NULL;
 		psp2sgx_job_cache = NULL;
 		return err;
@@ -2610,8 +2704,10 @@ void psp2sgx_sched_fini(struct psp2sgx_device *sgx)
 	drm_sched_fini(&sgx->sched);
 	mk_jobs_fini(sgx);
 	rcu_barrier();
+	kmem_cache_destroy(psp2sgx_mk_ops_cache);
 	kmem_cache_destroy(psp2sgx_fence_cache);
 	kmem_cache_destroy(psp2sgx_job_cache);
+	psp2sgx_mk_ops_cache = NULL;
 	psp2sgx_fence_cache = NULL;
 	psp2sgx_job_cache = NULL;
 }

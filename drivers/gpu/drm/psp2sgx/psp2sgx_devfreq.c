@@ -24,7 +24,7 @@
 /* simple_ondemand's thresholds: panfrost's, chosen there by experiment */
 #define PSP2SGX_DEVFREQ_UP		45
 #define PSP2SGX_DEVFREQ_DOWN		5
-#define PSP2SGX_DEVFREQ_POLL_MS		16
+#define PSP2SGX_DEVFREQ_POLL_MS		32
 
 static int psp2sgx_devfreq_target(struct device *dev, unsigned long *freq, u32 flags)
 {

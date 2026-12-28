@@ -3202,6 +3202,9 @@ struct wireless_dev *mwifiex_add_virtual_intf(struct wiphy *wiphy,
 		goto err_reg_netdev;
 	}
 
+	if (!gro_cells_init(&priv->gro_cells, dev))
+		priv->gro_cells_ready = true;
+
 	mwifiex_dbg(adapter, INFO,
 		    "info: %s: Marvell 802.11 Adapter\n", dev->name);
 
@@ -3258,6 +3261,11 @@ int mwifiex_del_virtual_intf(struct wiphy *wiphy, struct wireless_dev *wdev)
 
 	if (netif_carrier_ok(priv->netdev))
 		netif_carrier_off(priv->netdev);
+
+	if (priv->gro_cells_ready) {
+		gro_cells_destroy(&priv->gro_cells);
+		priv->gro_cells_ready = false;
+	}
 
 	if (wdev->netdev->reg_state == NETREG_REGISTERED)
 		cfg80211_unregister_netdevice(wdev->netdev);

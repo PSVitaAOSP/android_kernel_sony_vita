@@ -83,6 +83,7 @@
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_atomic_uapi.h>
+#include <drm/drm_blend.h>
 #include <drm/drm_bridge.h>
 #include <drm/drm_bridge_connector.h>
 #include <drm/drm_client.h>
@@ -217,6 +218,7 @@ struct vita_display {
 	struct drm_device drm;
 	struct drm_crtc crtc;
 	struct drm_plane plane;
+	struct drm_plane overlay_plane;
 	struct drm_encoder encoder;
 	struct drm_connector connector;
 
@@ -1496,6 +1498,11 @@ static const u32 vita_plane_formats[] = {
 	DRM_FORMAT_YUV420,
 };
 
+static const u32 vita_overlay_formats[] = {
+	DRM_FORMAT_ABGR8888,
+	DRM_FORMAT_ARGB8888,
+};
+
 /* A framebuffer scanned onto the full head (1:1 for RGB, HW-scaled for YUV420) */
 static int vita_plane_check(struct drm_plane *plane, struct drm_atomic_commit *state,
 			    u32 width, u32 height)
@@ -1543,6 +1550,7 @@ static u32 vita_iftu_format(const struct drm_framebuffer *fb)
 {
 	switch (fb->format->format) {
 	case DRM_FORMAT_XRGB8888:
+	case DRM_FORMAT_ARGB8888:
 		return IFTU_FMT_BGRA;
 	case DRM_FORMAT_YUV420:
 		return IFTU_FMT_YCBCR420;
@@ -1619,6 +1627,56 @@ static const struct drm_plane_helper_funcs vita_plane_helper_funcs = {
 	.atomic_check = vita_plane_atomic_check,
 	.atomic_update = vita_plane_atomic_update,
 	.atomic_disable = vita_plane_atomic_disable,
+};
+
+static int vita_overlay_plane_atomic_check(struct drm_plane *plane,
+					   struct drm_atomic_commit *state)
+{
+	return vita_plane_check(plane, state, OLED_WIDTH, OLED_HEIGHT);
+}
+
+static void vita_overlay_plane_atomic_update(struct drm_plane *plane,
+					     struct drm_atomic_commit *state)
+{
+	struct vita_display *vd = to_vd(plane->dev);
+	struct drm_plane_state *new = drm_atomic_get_new_plane_state(state, plane);
+	struct drm_framebuffer *fb = new->fb;
+	struct vita_scanout s;
+
+	if (!new->visible || !fb) {
+		vita_iftu_flip(vd, PLANE_B, NULL);
+		return;
+	}
+	vita_iftu_set_alpha(vd->iftu[PLANE_B],
+			    new->pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE ? 0x100 : 0xff);
+	if (readl(vd->iftuc + IFTUC_MERGE) != 2) {
+		writel(2, vd->iftuc + IFTUC_MERGE);
+		writel(BIT(0), vd->iftuc + IFTUC_CONTROL);
+		writel(1, vd->iftuc + IFTUC_START);
+		readl(vd->iftuc + IFTUC_START);
+	}
+	vita_plane_scanout(new, OLED_WIDTH, OLED_HEIGHT, &s);
+	vita_iftu_flip(vd, PLANE_B, &s);
+}
+
+static void vita_overlay_plane_atomic_disable(struct drm_plane *plane,
+					      struct drm_atomic_commit *state)
+{
+	struct vita_display *vd = to_vd(plane->dev);
+	struct drm_plane_state *old = drm_atomic_get_old_plane_state(state, plane);
+	struct drm_crtc_state *crtc_state;
+
+	if (!old->crtc)
+		return;
+	crtc_state = drm_atomic_get_new_crtc_state(state, old->crtc);
+	if (crtc_state && crtc_state->active)
+		vita_iftu_flip(vd, PLANE_B, NULL);
+}
+
+static const struct drm_plane_helper_funcs vita_overlay_plane_helper_funcs = {
+	.atomic_check = vita_overlay_plane_atomic_check,
+	.atomic_update = vita_overlay_plane_atomic_update,
+	.atomic_disable = vita_overlay_plane_atomic_disable,
 };
 
 static const struct drm_plane_funcs vita_plane_funcs = {
@@ -2113,6 +2171,17 @@ static int vita_panel_kms_init(struct vita_display *vd)
 	if (ret)
 		return ret;
 	drm_plane_helper_add(&vd->plane, &vita_plane_helper_funcs);
+
+	ret = drm_universal_plane_init(drm, &vd->overlay_plane, BIT(0), &vita_plane_funcs,
+				       vita_overlay_formats, ARRAY_SIZE(vita_overlay_formats),
+				       NULL, DRM_PLANE_TYPE_OVERLAY, NULL);
+	if (ret)
+		return ret;
+	drm_plane_helper_add(&vd->overlay_plane, &vita_overlay_plane_helper_funcs);
+	drm_plane_create_blend_mode_property(&vd->overlay_plane,
+					     BIT(DRM_MODE_BLEND_PIXEL_NONE) |
+					     BIT(DRM_MODE_BLEND_PREMULTI) |
+					     BIT(DRM_MODE_BLEND_COVERAGE));
 
 	ret = drm_crtc_init_with_planes(drm, &vd->crtc, &vd->plane, NULL,
 					&vita_crtc_funcs, "oled");

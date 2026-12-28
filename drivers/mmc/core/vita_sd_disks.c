@@ -59,7 +59,7 @@
 #define SD_MAX_SEGS		128
 #define SD_WRITE_TIMEOUT_MS	10000
 #define VITA_SD_MINORS		16
-#define VITA_SD_READAHEAD_KB	512
+#define VITA_SD_READAHEAD_KB	256
 
 struct vita_sd_extent {
 	u32 start;

@@ -94,6 +94,8 @@ static int vita_iftu2_check(struct vita_iftu2 *iftu, const struct vita_iftu2_job
 		ok = pitch >= job->width * 4;
 	else if (job->dst_format == VITA_IFTU2_FMT_NV12)
 		ok = pitch == job->width;
+	else if (job->dst_format == VITA_IFTU2_FMT_VNZ_AVC)
+		ok = pitch >= job->width && !(pitch & 15);
 	else
 		ok = pitch == ALIGN(job->width, 32);
 	if (job->width & 15 || !ok) {
@@ -129,7 +131,8 @@ static void vita_iftu2_program(struct vita_iftu2 *iftu, const struct vita_iftu2_
 	writel(job->width, r + IFTU_DST_WIDTH);
 	writel(job->height, r + IFTU_DST_HEIGHT);
 	writel(pad, r + IFTU_DST_LEFTOVER);
-	writel(rgb || job->dst_format == VITA_IFTU2_FMT_NV12 ? 0 : pad / 2, r + IFTU_DST_ALIGN);
+	writel(rgb || job->dst_format == VITA_IFTU2_FMT_NV12 ? 0 :
+	       job->dst_format == VITA_IFTU2_FMT_VNZ_AVC ? pad : pad / 2, r + IFTU_DST_ALIGN);
 	writel(IFTU_UNIT_SCALE, r + IFTU_SCALE_X);
 	writel(IFTU_UNIT_SCALE, r + IFTU_SCALE_Y);
 	writel(3, r + IFTU_UPDATE);

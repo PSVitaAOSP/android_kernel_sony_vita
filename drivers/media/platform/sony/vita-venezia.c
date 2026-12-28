@@ -20,6 +20,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/math64.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -33,6 +34,7 @@
 #include <drm/psp2sgx_cdram.h>
 #include <uapi/linux/vita-venezia.h>
 
+#include "vita-iftu2.h"
 #include "vita-media-bus.h"
 
 #define VNZ_FIRMWARE		"vita/vnzimg.bin"
@@ -45,7 +47,7 @@
 #define VNZ_HEAPS_MAX		8
 #define VNZ_HEAP_CDRAM		0x3000u		/* 128 MiB of CDRAM at 0x20000000: Linux's */
 /* what replaces it, from psp2sgx's CDRAM (the firmware does not start with it elsewhere) */
-#define VNZ_HEAP_CDRAM_SIZE	0x10000u
+#define VNZ_HEAP_CDRAM_SIZE	0x40000u
 
 /* SPRAM: the boot word, the slots' command blocks, and Sony's bounce area at the top */
 #define SPRAM_PA		0x1f840000u
@@ -96,9 +98,165 @@
 #define CMD_STOP		0x1fc		/* no reply: the boot word goes to 0x10000 */
 #define CMD_JPEG_DECODE		0x1c0		/* SceAvcodec sceJpegDecodeMJpegYCbCr */
 #define CMD_JPEG_ENCODE		0x1c5		/* SceAvcodec ksceJpegEncoderEncode */
+#define CMD_VID_ENG_QUERY_MEM	0x060		/* DSP0 video engine query work size */
+#define CMD_VID_ENG_CREATE	0x061		/* DSP0 video engine create */
+#define CMD_VID_ENG_DELETE	0x062		/* DSP0 video engine delete */
+#define CMD_AVCENC_QUERY_MEM	0x010		/* AVC encoder query mem sizes */
+#define CMD_AVCENC_CREATE	0x011		/* AVC encoder create + SPS/PPS + SetParam */
+#define CMD_AVCENC_ENCODE	0x012		/* AVC encoder encode frame + GetNal */
+#define CMD_AVCENC_STOP		0x013		/* AVC encoder flush/stop + GetNal */
+#define CMD_AVCENC_DELETE	0x014		/* AVC encoder delete */
 #define MEM_LOCAL		1		/* the image's heap 0x1000, 2 MiB at 0x40a00000 */
 #define VNZ_JPEG_MAX_IN		(2u << 20)
 #define VNZ_JPEG_MAX_OUT	(8u << 20)
+
+#define VNZ_AVC_CMD_FLUSH	0x00
+#define VNZ_AVC_CMD_NORMAL	0x01
+#define VNZ_AVC_CMD_FORCE_IDR	0x20
+#define VNZ_AVC_CMD_FORCE_I	0x40
+
+struct vnz_vid_engine_ctrl {
+	u32 work_header_pa;
+	u32 engine_handle;
+	u32 reserved_08[6];
+	u32 num_dec_streams;
+	u32 num_enc_streams;
+	u32 max_mb_pool_param;
+	u16 max_width;
+	u16 pad_2e;
+	u32 reserved_30[2];
+	u32 work_buf_pa;
+	u32 work_buf_size;
+	u8  pad_40[0xc0];
+} __packed;
+
+struct vnz_avcenc_nal {
+	u32 data_pa;
+	u32 size;
+	u8  nal_type;
+	u8  nal_ref_idc;
+	u16 pad;
+} __packed;
+
+struct vnz_avcenc_pic_slot {
+	u32 y_buf_pa;
+	u32 reserved_04[3];
+	u16 width;
+	u16 height;
+	u16 pitch_y;
+	u16 pitch_c;
+	u8  encode_cmd;
+	u8  pad_19[3];
+	u32 out_au_count;
+} __packed;
+
+struct vnz_avcenc_au_info {
+	u32 es_data_pa;
+	u32 es_size;
+	u32 num_nals;
+	u8  pic_type;
+	u8  field_0d;
+	u8  status;
+	u8  pad_0f;
+	u32 info1;
+	u32 info0;
+	u8  pad_18[0xe8];
+} __packed;
+
+struct vnz_avcenc_ctrl {
+	u32 priv_state_pa;
+	u32 enc_handle;
+
+	u32 engine_handle;
+	u8  profile_idc;
+	u8  level_idc;
+	u16 width;
+	u16 height;
+	u8  reserved_12;
+	u8  num_slices;
+	u8  reserved_14;
+	u8  num_ref_frames;
+	u8  entropy_mode;
+	u8  deblock_mode;
+	u32 num_units_in_tick;
+	u32 time_scale;
+	u32 max_bitrate;
+	u32 max_cpb_size;
+	u8  preset_mode;
+	u8  no_vui_flag;
+	u8  idr_enable;
+	u8  pad_2b;
+	u32 sar_ptr_mep;
+	u32 vui_ptr_mep;
+	u32 reserved_34;
+
+	u8  aspect_ratio_idc;
+	u8  pad_39[3];
+	u16 sar_width;
+	u16 sar_height;
+	u8  vui_color_present;
+	u8  pad_41[3];
+	u8  vui_video_format;
+	u8  vui_full_range;
+	u8  vui_color_desc_present;
+	u8  vui_color_primaries;
+	u8  vui_transfer_char;
+	u8  vui_matrix_coeffs;
+	u16 pad_4a;
+
+	u32 sw_mem_pa;
+	u32 sw_mem_size;
+	u32 hw_work_pa;
+	u32 hw_work_size;
+	u32 es_max_size;
+
+	struct vnz_avcenc_nal sps;
+	struct vnz_avcenc_nal pps;
+
+	u32 target_bitrate;
+	u32 rc_max_br_or_iqp;
+	u32 rc_vbv_or_pqp;
+	u32 idr_interval;
+	u32 dyn_num_units;
+	u32 dyn_time_scale;
+
+	u32 au_info_pa;
+	u32 au_max_out;
+	struct vnz_avcenc_nal nals[12];
+	u32 sps_scratch_pa;
+	u32 pps_scratch_pa;
+
+	u32 cur_slot;
+	struct vnz_avcenc_pic_slot slot[2];
+	u32 reserved_174[2];
+	u32 encode_arg6;
+	u8  pad_180[0x80];
+} __packed;
+
+static_assert(sizeof(struct vnz_vid_engine_ctrl) == 0x100);
+static_assert(offsetof(struct vnz_vid_engine_ctrl, work_buf_size) == 0x3c);
+static_assert(sizeof(struct vnz_avcenc_nal) == 0x0c);
+static_assert(sizeof(struct vnz_avcenc_pic_slot) == 0x20);
+static_assert(sizeof(struct vnz_avcenc_au_info) == 0x100);
+static_assert(sizeof(struct vnz_avcenc_ctrl) == 0x200);
+static_assert(offsetof(struct vnz_avcenc_ctrl, sw_mem_pa) == 0x4c);
+static_assert(offsetof(struct vnz_avcenc_ctrl, sps) == 0x60);
+static_assert(offsetof(struct vnz_avcenc_ctrl, target_bitrate) == 0x78);
+static_assert(offsetof(struct vnz_avcenc_ctrl, au_info_pa) == 0x90);
+static_assert(offsetof(struct vnz_avcenc_ctrl, sps_scratch_pa) == 0x128);
+static_assert(offsetof(struct vnz_avcenc_ctrl, cur_slot) == 0x130);
+static_assert(offsetof(struct vnz_avcenc_ctrl, slot) == 0x134);
+static_assert(offsetof(struct vnz_avcenc_ctrl, encode_arg6) == 0x17c);
+
+/* Control & scratch block layout inside one coherent 0x800-byte allocation */
+#define VNZ_AVC_OFF_ENG		0x000
+#define VNZ_AVC_OFF_WORK_HDR	0x100
+#define VNZ_AVC_OFF_PRIV	0x200
+#define VNZ_AVC_OFF_AU_INFO	0x300
+#define VNZ_AVC_OFF_SPS_SCR	0x400
+#define VNZ_AVC_OFF_PPS_SCR	0x500
+#define VNZ_AVC_OFF_ENC		0x600
+#define VNZ_AVC_CTRL_SIZE	0x800
 
 /* a decoder's block (SceAvcodec 0x810035ec) */
 #define BLK_HANDLE		0		/* the codec << 16 | the stream's index */
@@ -146,7 +304,37 @@ struct vita_venezia {
 	struct drm_mm_node heap;	/* in place of the image's CDRAM heap */
 	u32 perf;			/* 0x1f7's word: create's second argument */
 	void *pcm;			/* the PCM out of SPRAM, on its way to the caller */
+	struct vita_iftu2 *iftu;	/* IFTU2 for AVC encoder 0x80020000 input conversion */
+	bool avc_active;		/* single AVC encoder stream at a time */
 	struct miscdevice misc;
+};
+
+/* Contiguous CDRAM buffer: always inside 0x20000000-0x27FFFFFF so Venezia's
+ * 0x00804FDE maps it into L2-coherent public memory (0xC8000000-0xCFFFFFFF)
+ * shared across all 8 MPE cores, using zero main RAM. */
+struct vnz_cdram_buf {
+	struct drm_mm_node node;
+	void __iomem *iomem;
+	void *va;
+	u32 pa;
+	u32 size;
+};
+
+struct vnz_avcenc {
+	u16 width, height;
+	u16 aligned_w, aligned_h;
+	u8  pixel_format;
+	unsigned int generation;
+	bool engine_created;
+	bool enc_created;
+
+	struct vnz_cdram_buf ctrl;
+	struct vnz_cdram_buf eng_work;
+	struct vnz_cdram_buf sw_mem;
+	struct vnz_cdram_buf hw_work;
+	struct vnz_cdram_buf yuv;
+	struct vnz_cdram_buf stage;
+	u32 yuv_slot_size;
 };
 
 struct vnz_dec {
@@ -157,6 +345,7 @@ struct vnz_dec {
 	unsigned int generation;
 	u32 mem, mem_size;
 	bool open;
+	struct vnz_avcenc *avc;
 };
 
 static irqreturn_t vnz_irq(int irq, void *data)
@@ -743,6 +932,598 @@ err_free:
 	return ret;
 }
 
+static u8 vnz_avc_auto_level(u16 w, u16 h, u32 num_units, u32 time_scale)
+{
+	static const struct {
+		u8 idc;
+		u32 max_mb;
+		u32 max_mbps;
+	} levels[] = {
+		{ 30, 1620,  40500 },
+		{ 31, 3600, 108000 },
+		{ 32, 5120, 216000 },
+		{ 40, 8192, 245760 },
+		{ 41, 8192, 245760 },
+		{ 42, 8704, 522240 },
+	};
+	u32 mbs = DIV_ROUND_UP(w, 16) * DIV_ROUND_UP(h, 16);
+	u64 mbps = div_u64((u64)mbs * time_scale, 2u * num_units);
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(levels); i++)
+		if (mbs <= levels[i].max_mb && mbps <= levels[i].max_mbps)
+			return levels[i].idc;
+	return 42;
+}
+
+static int vnz_cdram_alloc(struct vnz_cdram_buf *b, u32 size)
+{
+	u32 alloc_size = ALIGN(size, PAGE_SIZE);
+	int ret;
+
+	ret = psp2sgx_cdram_alloc_aligned(alloc_size, PAGE_SIZE, &b->node);
+	if (ret)
+		return ret;
+	b->iomem = ioremap_wc(b->node.start, alloc_size);
+	if (!b->iomem) {
+		psp2sgx_cdram_free(&b->node);
+		return -ENOMEM;
+	}
+	b->va = (void __force *)b->iomem;
+	b->pa = (u32)b->node.start;
+	b->size = alloc_size;
+	return 0;
+}
+
+static void vnz_cdram_free(struct vnz_cdram_buf *b)
+{
+	if (b->iomem) {
+		iounmap(b->iomem);
+		b->iomem = NULL;
+		b->va = NULL;
+	}
+	if (drm_mm_node_allocated(&b->node))
+		psp2sgx_cdram_free(&b->node);
+	b->pa = 0;
+	b->size = 0;
+}
+
+static void *vnz_avc_pa_to_va(struct vnz_avcenc *avc, u32 pa, u32 len)
+{
+	if (!pa || !len)
+		return NULL;
+	/* Venezia may return either physical 0x20xxxxxx or public VA 0xC8xxxxxx */
+	if (pa >= 0xc8000000u && pa < 0xd0000000u)
+		pa -= 0xa8000000u;
+	if (pa >= avc->sw_mem.pa &&
+	    pa - avc->sw_mem.pa <= avc->sw_mem.size &&
+	    len <= avc->sw_mem.size - (pa - avc->sw_mem.pa))
+		return avc->sw_mem.va + (pa - avc->sw_mem.pa);
+	if (pa >= avc->ctrl.pa &&
+	    pa - avc->ctrl.pa <= VNZ_AVC_CTRL_SIZE &&
+	    len <= VNZ_AVC_CTRL_SIZE - (pa - avc->ctrl.pa))
+		return avc->ctrl.va + (pa - avc->ctrl.pa);
+	return NULL;
+}
+
+/* Under vnz->lock */
+static void vnz_avcenc_destroy(struct vnz_dec *dec)
+{
+	struct vita_venezia *vnz = dec->vnz;
+	struct vnz_avcenc *avc = dec->avc;
+	u32 result = 0;
+
+	if (!avc)
+		return;
+	if (vnz->on && !vnz->dead && avc->generation == vnz->generation) {
+		if (avc->enc_created)
+			vnz_call(vnz, CMD_AVCENC_DELETE,
+				 avc->ctrl.pa + VNZ_AVC_OFF_ENC,
+				 avc->ctrl.pa + VNZ_AVC_OFF_ENG,
+				 sizeof(struct vnz_avcenc_ctrl),
+				 sizeof(struct vnz_vid_engine_ctrl), &result);
+		if (avc->engine_created)
+			vnz_call(vnz, CMD_VID_ENG_DELETE,
+				 avc->ctrl.pa + VNZ_AVC_OFF_ENG, 0,
+				 sizeof(struct vnz_vid_engine_ctrl), 0, &result);
+	}
+	vnz_cdram_free(&avc->stage);
+	vnz_cdram_free(&avc->yuv);
+	vnz_cdram_free(&avc->hw_work);
+	vnz_cdram_free(&avc->sw_mem);
+	vnz_cdram_free(&avc->eng_work);
+	vnz_cdram_free(&avc->ctrl);
+	kfree(avc);
+	dec->avc = NULL;
+	vnz->avc_active = false;
+}
+
+static long vnz_avcenc_open_ioctl(struct vnz_dec *dec, void __user *arg)
+{
+	struct vita_venezia *vnz = dec->vnz;
+	struct vita_vnz_avcenc_open req;
+	struct vnz_avcenc *avc = NULL;
+	struct vnz_vid_engine_ctrl *eng;
+	struct vnz_avcenc_ctrl *enc;
+	u32 result = 0;
+	u32 slot_bytes;
+	int ret;
+
+	if (copy_from_user(&req, arg, sizeof(req)))
+		return -EFAULT;
+	if (req.width < 64 || req.width > 1920 || (req.width & 1) ||
+	    req.height < 64 || req.height > 1088 || (req.height & 1) ||
+	    req.pixel_format > VITA_VNZ_AVC_FMT_RAW_VNZ)
+		return -EINVAL;
+	if (!req.profile_idc)
+		req.profile_idc = VITA_VNZ_AVC_PROFILE_BASELINE;
+	if (req.profile_idc != VITA_VNZ_AVC_PROFILE_BASELINE &&
+	    req.profile_idc != VITA_VNZ_AVC_PROFILE_MAIN)
+		return -EINVAL;
+	if (req.profile_idc == VITA_VNZ_AVC_PROFILE_BASELINE)
+		req.entropy_mode = 0;
+	else if (req.entropy_mode > 1)
+		return -EINVAL;
+	if (!req.num_units_in_tick || !req.time_scale) {
+		req.num_units_in_tick = 4000;
+		req.time_scale = 240000;
+	}
+	if (req.time_scale < 2u * req.num_units_in_tick)
+		return -EINVAL;
+	if (!req.level_idc)
+		req.level_idc = vnz_avc_auto_level(req.width, req.height,
+						   req.num_units_in_tick, req.time_scale);
+	if (!req.idr_interval)
+		req.idr_interval = 30;
+	if (req.idr_interval > 300)
+		req.idr_interval = 300;
+	if (req.pixel_format != VITA_VNZ_AVC_FMT_RAW_VNZ && !vnz->iftu)
+		return -ENODEV;
+
+	mutex_lock(&vnz->lock);
+	if (dec->open || dec->avc || vnz->avc_active) {
+		mutex_unlock(&vnz->lock);
+		return -EBUSY;
+	}
+	if (!vnz->on) {
+		ret = vnz_start(vnz);
+		if (ret) {
+			mutex_unlock(&vnz->lock);
+			return ret;
+		}
+	}
+
+	avc = kzalloc(sizeof(*avc), GFP_KERNEL);
+	if (!avc) {
+		mutex_unlock(&vnz->lock);
+		return -ENOMEM;
+	}
+	avc->width = req.width;
+	avc->height = req.height;
+	avc->aligned_w = ALIGN(req.width, 16);
+	avc->aligned_h = ALIGN(req.height, 16);
+	avc->pixel_format = req.pixel_format;
+	avc->generation = vnz->generation;
+	dec->avc = avc;
+	vnz->avc_active = true;
+
+	ret = vnz_cdram_alloc(&avc->ctrl, VNZ_AVC_CTRL_SIZE);
+	if (ret)
+		goto err;
+	memset(avc->ctrl.va, 0, VNZ_AVC_CTRL_SIZE);
+	eng = avc->ctrl.va + VNZ_AVC_OFF_ENG;
+	enc = avc->ctrl.va + VNZ_AVC_OFF_ENC;
+
+	/* 1. DSP0 Video Engine QueryMem (0x060) */
+	eng->num_dec_streams = 0;
+	eng->num_enc_streams = 1;
+	eng->max_mb_pool_param = max_t(u32, 0x100, ALIGN(avc->aligned_w >> 4, 0x20));
+	eng->max_width = avc->aligned_w;
+	wmb();
+	ret = vnz_call(vnz, CMD_VID_ENG_QUERY_MEM, avc->ctrl.pa + VNZ_AVC_OFF_ENG, 0,
+		       sizeof(*eng), 0, &result);
+	rmb();
+	if (ret || result || !eng->work_buf_size) {
+		dev_err(vnz->dev, "avcenc engine query failed: ret=%d res=%#x size=%#x\n",
+			ret, result, eng->work_buf_size);
+		ret = ret ?: -EIO;
+		goto err;
+	}
+	ret = vnz_cdram_alloc(&avc->eng_work, ALIGN(eng->work_buf_size, 256));
+	if (ret)
+		goto err;
+	memset(avc->eng_work.va, 0, avc->eng_work.size);
+
+	/* 2. DSP0 Video Engine Create (0x061) */
+	eng->work_header_pa = avc->ctrl.pa + VNZ_AVC_OFF_WORK_HDR;
+	eng->work_buf_pa = avc->eng_work.pa;
+	eng->work_buf_size = avc->eng_work.size;
+	wmb();
+	ret = vnz_call(vnz, CMD_VID_ENG_CREATE, avc->ctrl.pa + VNZ_AVC_OFF_ENG, vnz->perf,
+		       sizeof(*eng), 0, &result);
+	rmb();
+	if (ret || result || !eng->engine_handle) {
+		dev_err(vnz->dev, "avcenc engine create failed: ret=%d res=%#x handle=%#x\n",
+			ret, result, eng->engine_handle);
+		ret = ret ?: -EIO;
+		goto err;
+	}
+	avc->engine_created = true;
+
+	/* 3. AVC Encoder QueryMem (0x010) */
+	enc->profile_idc = req.profile_idc;
+	enc->level_idc = req.level_idc;
+	enc->width = req.width;
+	enc->height = req.height;
+	enc->num_slices = 1;
+	enc->num_ref_frames = 1;
+	enc->entropy_mode = req.entropy_mode;
+	enc->deblock_mode = 0;
+	enc->num_units_in_tick = req.num_units_in_tick;
+	enc->time_scale = req.time_scale;
+	enc->idr_enable = 1;
+	wmb();
+	ret = vnz_call(vnz, CMD_AVCENC_QUERY_MEM, avc->ctrl.pa + VNZ_AVC_OFF_ENC, 0,
+		       sizeof(*enc), 0, &result);
+	rmb();
+	if (ret || result || !enc->sw_mem_size || !enc->hw_work_size) {
+		dev_err(vnz->dev, "avcenc query failed: ret=%d res=%#x sw=%#x hw=%#x\n",
+			ret, result, enc->sw_mem_size, enc->hw_work_size);
+		ret = ret ?: -EIO;
+		goto err;
+	}
+
+	slot_bytes = ALIGN((u32)avc->aligned_w * avc->aligned_h * 3u / 2u, 256);
+	avc->yuv_slot_size = slot_bytes;
+
+	ret = vnz_cdram_alloc(&avc->sw_mem, ALIGN(enc->sw_mem_size, 256));
+	if (!ret)
+		ret = vnz_cdram_alloc(&avc->hw_work, ALIGN(enc->hw_work_size, 256));
+	if (!ret)
+		ret = vnz_cdram_alloc(&avc->yuv, avc->yuv_slot_size * 2);
+	if (ret)
+		goto err;
+	memset(avc->sw_mem.va, 0, avc->sw_mem.size);
+	memset(avc->hw_work.va, 0, avc->hw_work.size);
+	memset(avc->yuv.va, 0, avc->yuv.size);
+
+	if (req.pixel_format != VITA_VNZ_AVC_FMT_RAW_VNZ) {
+		u32 bpp_num = req.pixel_format == VITA_VNZ_AVC_FMT_RGBA ? 4 : 3;
+		u32 bpp_den = req.pixel_format == VITA_VNZ_AVC_FMT_RGBA ? 1 : 2;
+		u32 stage_bytes = ALIGN((u32)avc->aligned_w * avc->aligned_h * bpp_num / bpp_den,
+					256);
+
+		ret = vnz_cdram_alloc(&avc->stage, stage_bytes);
+		if (ret)
+			goto err;
+	}
+
+	/* 4. AVC Encoder Create (0x011: Create + GetSPS/PPS + SetParam) */
+	enc->priv_state_pa = avc->ctrl.pa + VNZ_AVC_OFF_PRIV;
+	enc->engine_handle = eng->engine_handle;
+	enc->sw_mem_pa = avc->sw_mem.pa;
+	enc->sw_mem_size = avc->sw_mem.size;
+	enc->hw_work_pa = avc->hw_work.pa;
+	enc->hw_work_size = avc->hw_work.size;
+	enc->target_bitrate = req.target_bitrate;
+	if (req.target_bitrate) {
+		u32 max_br = req.max_bitrate ? req.max_bitrate :
+			     min_t(u32, 20000000u, req.target_bitrate + req.target_bitrate / 5u);
+
+		enc->rc_max_br_or_iqp = max(max_br, req.target_bitrate);
+		enc->rc_vbv_or_pqp = 0; /* Venezia level default CPB */
+	} else {
+		enc->rc_max_br_or_iqp = req.i_qp ? req.i_qp : 26;
+		enc->rc_vbv_or_pqp = req.p_qp ? req.p_qp : 28;
+	}
+	enc->idr_interval = req.idr_interval;
+	enc->dyn_num_units = 0;
+	enc->dyn_time_scale = 0;
+	enc->au_info_pa = avc->ctrl.pa + VNZ_AVC_OFF_AU_INFO;
+	enc->au_max_out = 1;
+	enc->sps_scratch_pa = avc->ctrl.pa + VNZ_AVC_OFF_SPS_SCR;
+	enc->pps_scratch_pa = avc->ctrl.pa + VNZ_AVC_OFF_PPS_SCR;
+	enc->cur_slot = 0;
+	for (result = 0; result < 2; result++) {
+		enc->slot[result].y_buf_pa = avc->yuv.pa + result * avc->yuv_slot_size;
+		enc->slot[result].width = avc->aligned_w;
+		enc->slot[result].height = avc->aligned_h;
+		enc->slot[result].pitch_y = avc->aligned_w;
+		enc->slot[result].pitch_c = avc->aligned_w;
+		enc->slot[result].encode_cmd = VNZ_AVC_CMD_NORMAL;
+		enc->slot[result].out_au_count = 0;
+	}
+	wmb();
+	ret = vnz_call(vnz, CMD_AVCENC_CREATE, avc->ctrl.pa + VNZ_AVC_OFF_ENC,
+		       avc->ctrl.pa + VNZ_AVC_OFF_ENG, sizeof(*enc), sizeof(*eng), &result);
+	rmb();
+	if (ret || result || !enc->enc_handle) {
+		dev_err(vnz->dev, "avcenc create failed: ret=%d res=%#x handle=%#x\n",
+			ret, result, enc->enc_handle);
+		ret = ret ?: -EIO;
+		goto err;
+	}
+	avc->enc_created = true;
+
+	/* Copy SPS + PPS as Annex-B CSD if requested */
+	if (req.csd_buf && req.csd_size) {
+		static const u8 sc[4] = { 0, 0, 0, 1 };
+		void *sps_va = vnz_avc_pa_to_va(avc, enc->sps.data_pa, enc->sps.size);
+		void *pps_va = vnz_avc_pa_to_va(avc, enc->pps.data_pa, enc->pps.size);
+		u32 need = 0;
+
+		if (sps_va)
+			need += 4 + enc->sps.size;
+		if (pps_va)
+			need += 4 + enc->pps.size;
+		if (need > req.csd_size) {
+			ret = -ENOSPC;
+			goto err;
+		}
+		if (need) {
+			u8 __user *dst = u64_to_user_ptr(req.csd_buf);
+			u32 off = 0;
+
+			if (sps_va) {
+				if (copy_to_user(dst + off, sc, 4) ||
+				    copy_to_user(dst + off + 4, sps_va, enc->sps.size)) {
+					ret = -EFAULT;
+					goto err;
+				}
+				off += 4 + enc->sps.size;
+			}
+			if (pps_va) {
+				if (copy_to_user(dst + off, sc, 4) ||
+				    copy_to_user(dst + off + 4, pps_va, enc->pps.size)) {
+					ret = -EFAULT;
+					goto err;
+				}
+				off += 4 + enc->pps.size;
+			}
+		}
+		req.csd_size = need;
+	} else {
+		req.csd_size = 0;
+	}
+	req.es_max_size = enc->es_max_size;
+	dev_info(vnz->dev, "avcenc %ux%u (aligned %ux%u) prof=%u lvl=%u br=%u sps=%uB pps=%uB\n",
+		 req.width, req.height, avc->aligned_w, avc->aligned_h,
+		 req.profile_idc, req.level_idc, req.target_bitrate,
+		 enc->sps.size, enc->pps.size);
+	mutex_unlock(&vnz->lock);
+	return copy_to_user(arg, &req, sizeof(req)) ? -EFAULT : 0;
+
+err:
+	vnz_avcenc_destroy(dec);
+	mutex_unlock(&vnz->lock);
+	return ret;
+}
+
+static int vnz_avc_copy_plane(u8 *dst, u32 dst_stride, u32 dst_h,
+			      const u8 __user *src, u32 src_w, u32 src_h)
+{
+	u32 y;
+
+	for (y = 0; y < src_h; y++) {
+		if (copy_from_user(dst + y * dst_stride, src + y * src_w, src_w))
+			return -EFAULT;
+		if (dst_stride > src_w)
+			memset(dst + y * dst_stride + src_w,
+			       dst[y * dst_stride + src_w - 1], dst_stride - src_w);
+	}
+	for (; y < dst_h; y++)
+		memcpy(dst + y * dst_stride, dst + (src_h - 1) * dst_stride, dst_stride);
+	return 0;
+}
+
+static int vnz_avc_load_input(struct vita_venezia *vnz, struct vnz_avcenc *avc,
+			      u32 slot_idx, u64 user_buf, u32 user_size)
+{
+	const u8 __user *src = u64_to_user_ptr(user_buf);
+	u32 w = avc->width, h = avc->height;
+	u32 aw = avc->aligned_w, ah = avc->aligned_h;
+	u32 need;
+	u8 *dst;
+	int ret;
+
+	if (avc->pixel_format == VITA_VNZ_AVC_FMT_RAW_VNZ) {
+		need = aw * ah * 3u / 2u;
+		if (user_size < need)
+			return -EINVAL;
+		dst = avc->yuv.va + slot_idx * avc->yuv_slot_size;
+		return copy_from_user(dst, src, need) ? -EFAULT : 0;
+	}
+
+	dst = avc->stage.va;
+	if (avc->pixel_format == VITA_VNZ_AVC_FMT_RGBA) {
+		need = w * h * 4u;
+		if (user_size < need)
+			return -EINVAL;
+		if (w == aw && h == ah) {
+			if (copy_from_user(dst, src, need))
+				return -EFAULT;
+		} else {
+			ret = vnz_avc_copy_plane(dst, aw * 4u, ah, src, w * 4u, h);
+			if (ret)
+				return ret;
+		}
+	} else if (avc->pixel_format == VITA_VNZ_AVC_FMT_NV12) {
+		need = w * h * 3u / 2u;
+		if (user_size < need)
+			return -EINVAL;
+		if (w == aw && h == ah) {
+			if (copy_from_user(dst, src, need))
+				return -EFAULT;
+		} else {
+			ret = vnz_avc_copy_plane(dst, aw, ah, src, w, h);
+			if (!ret)
+				ret = vnz_avc_copy_plane(dst + aw * ah, aw, ah / 2,
+							 src + w * h, w, h / 2);
+			if (ret)
+				return ret;
+		}
+	} else {
+		/* VITA_VNZ_AVC_FMT_YUV420P (I420) */
+		need = w * h * 3u / 2u;
+		if (user_size < need)
+			return -EINVAL;
+		if (w == aw && h == ah) {
+			if (copy_from_user(dst, src, need))
+				return -EFAULT;
+		} else {
+			u32 cw = w / 2, ch = h / 2, caw = aw / 2, cah = ah / 2;
+
+			ret = vnz_avc_copy_plane(dst, aw, ah, src, w, h);
+			if (!ret)
+				ret = vnz_avc_copy_plane(dst + aw * ah, caw, cah,
+							 src + w * h, cw, ch);
+			if (!ret)
+				ret = vnz_avc_copy_plane(dst + aw * ah + caw * cah, caw, cah,
+							 src + w * h + cw * ch, cw, ch);
+			if (ret)
+				return ret;
+		}
+	}
+
+	{
+		u32 slot_pa = avc->yuv.pa + slot_idx * avc->yuv_slot_size;
+		struct vita_iftu2_job job = {
+			.width = aw,
+			.height = ah,
+			.dst_format = VITA_IFTU2_FMT_VNZ_AVC,
+			.dst = {
+				slot_pa,
+				slot_pa + aw * ah,
+				slot_pa + aw * ah + (aw * ah) / 4,
+			},
+			.dst_pitch = aw,
+		};
+
+		if (avc->pixel_format == VITA_VNZ_AVC_FMT_RGBA) {
+			job.src_format = VITA_IFTU2_FMT_RGBA;
+			job.src[0] = avc->stage.pa;
+		} else if (avc->pixel_format == VITA_VNZ_AVC_FMT_NV12) {
+			job.src_format = VITA_IFTU2_FMT_NV12;
+			job.src[0] = avc->stage.pa;
+			job.src[1] = avc->stage.pa + aw * ah;
+		} else {
+			job.src_format = VITA_IFTU2_FMT_YCBCR420;
+			job.src[0] = avc->stage.pa;
+			job.src[1] = avc->stage.pa + aw * ah;
+			job.src[2] = avc->stage.pa + aw * ah + (aw * ah) / 4;
+		}
+		wmb();
+		return vita_iftu2_run(vnz->iftu, &job);
+	}
+}
+
+static long vnz_avcenc_encode_ioctl(struct vnz_dec *dec, void __user *arg)
+{
+	struct vita_venezia *vnz = dec->vnz;
+	struct vita_vnz_avcenc_frame req;
+	struct vnz_avcenc *avc;
+	struct vnz_avcenc_ctrl *enc;
+	struct vnz_avcenc_au_info *au;
+	u32 slot_idx, cmd, result = 0;
+	bool flush;
+	int ret;
+
+	if (copy_from_user(&req, arg, sizeof(req)))
+		return -EFAULT;
+
+	mutex_lock(&vnz->lock);
+	avc = dec->avc;
+	if (!avc || !avc->enc_created) {
+		ret = -EINVAL;
+		goto out;
+	}
+	if (!vnz->on || vnz->dead || avc->generation != vnz->generation) {
+		ret = -EPIPE;
+		goto out;
+	}
+
+	enc = avc->ctrl.va + VNZ_AVC_OFF_ENC;
+	au = avc->ctrl.va + VNZ_AVC_OFF_AU_INFO;
+	slot_idx = enc->cur_slot & 1u;
+	flush = !!(req.flags & VITA_VNZ_AVC_FLAG_FLUSH);
+
+	if (!flush) {
+		ret = vnz_avc_load_input(vnz, avc, slot_idx, req.in_buf, req.in_size);
+		if (ret)
+			goto out;
+		if (req.flags & VITA_VNZ_AVC_FLAG_FORCE_IDR)
+			enc->slot[slot_idx].encode_cmd = VNZ_AVC_CMD_FORCE_IDR;
+		else if (req.flags & VITA_VNZ_AVC_FLAG_FORCE_I)
+			enc->slot[slot_idx].encode_cmd = VNZ_AVC_CMD_FORCE_I;
+		else
+			enc->slot[slot_idx].encode_cmd = VNZ_AVC_CMD_NORMAL;
+		if (req.target_bitrate) {
+			u32 max_br = min_t(u32, 20000000u,
+					   req.target_bitrate + req.target_bitrate / 5u);
+
+			enc->target_bitrate = req.target_bitrate;
+			enc->rc_max_br_or_iqp = max(max_br, req.target_bitrate);
+		}
+		cmd = CMD_AVCENC_ENCODE;
+	} else {
+		enc->slot[slot_idx].encode_cmd = VNZ_AVC_CMD_FLUSH;
+		cmd = CMD_AVCENC_STOP;
+	}
+
+	enc->slot[slot_idx].out_au_count = 0;
+	enc->au_max_out = 1;
+	memset(au, 0, sizeof(*au));
+	memset(enc->nals, 0, sizeof(enc->nals));
+	wmb();
+
+	ret = vnz_call(vnz, cmd, avc->ctrl.pa + VNZ_AVC_OFF_ENC, 0,
+		       sizeof(*enc), 0, &result);
+	rmb();
+	if (ret || result) {
+		dev_err(vnz->dev, "avcenc %s failed: ret=%d res=%#x au_status=%#x\n",
+			flush ? "stop" : "encode", ret, result, au->status);
+		ret = ret ?: -EIO;
+		goto out;
+	}
+
+	req.out_flags = 0;
+	req.num_nals = 0;
+	if (au->es_size > 0 && au->es_data_pa) {
+		void *es_va = vnz_avc_pa_to_va(avc, au->es_data_pa, au->es_size);
+		u32 i, n = min_t(u32, au->num_nals, 12u);
+
+		if (!es_va) {
+			dev_err(vnz->dev, "avcenc bad es_data_pa=%#x size=%#x\n",
+				au->es_data_pa, au->es_size);
+			ret = -EIO;
+			goto out;
+		}
+		if (au->es_size > req.out_size) {
+			ret = -ENOSPC;
+			goto out;
+		}
+		if (copy_to_user(u64_to_user_ptr(req.out_buf), es_va, au->es_size)) {
+			ret = -EFAULT;
+			goto out;
+		}
+		req.out_size = au->es_size;
+		req.num_nals = au->num_nals;
+		req.out_flags = VITA_VNZ_AVC_OUT_HAS_AU;
+		for (i = 0; i < n; i++) {
+			if (enc->nals[i].nal_type == 5) {
+				req.out_flags |= VITA_VNZ_AVC_OUT_KEYFRAME;
+				break;
+			}
+		}
+	} else {
+		req.out_size = 0;
+	}
+	ret = copy_to_user(arg, &req, sizeof(req)) ? -EFAULT : 0;
+out:
+	mutex_unlock(&vnz->lock);
+	return ret;
+}
+
 static long vnz_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct vnz_dec *dec = file->private_data;
@@ -756,6 +1537,10 @@ static long vnz_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return vnz_jpeg_decode_ioctl(dec, (void __user *)arg);
 	case VITA_VNZ_IOC_JPEG_ENCODE:
 		return vnz_jpeg_encode_ioctl(dec, (void __user *)arg);
+	case VITA_VNZ_IOC_AVCENC_OPEN:
+		return vnz_avcenc_open_ioctl(dec, (void __user *)arg);
+	case VITA_VNZ_IOC_AVCENC_ENCODE:
+		return vnz_avcenc_encode_ioctl(dec, (void __user *)arg);
 	}
 	return -ENOTTY;
 }
@@ -777,6 +1562,7 @@ static int vnz_release(struct inode *inode, struct file *file)
 	struct vnz_dec *dec = file->private_data;
 
 	mutex_lock(&dec->vnz->lock);
+	vnz_avcenc_destroy(dec);
 	vnz_dec_delete(dec);
 	mutex_unlock(&dec->vnz->lock);
 	kfree(dec);
@@ -849,6 +1635,13 @@ static int vita_venezia_probe(struct platform_device *pdev)
 	vnz->pcm = devm_kmalloc(dev, SPRAM_PCM_MAX, GFP_KERNEL);
 	if (!vnz->es || !vnz->pcm)
 		return -ENOMEM;
+
+	vnz->iftu = devm_vita_iftu2_get(dev);
+	if (IS_ERR(vnz->iftu)) {
+		if (PTR_ERR(vnz->iftu) == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
+		vnz->iftu = NULL;
+	}
 
 	for (i = 0; i < VNZ_SLOTS; i++) {
 		vnz->irqs[i] = platform_get_irq(pdev, i);

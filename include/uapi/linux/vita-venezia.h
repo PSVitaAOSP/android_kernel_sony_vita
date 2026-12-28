@@ -71,4 +71,54 @@ struct vita_vnz_jpeg_encode {
 #define VITA_VNZ_IOC_JPEG_DECODE _IOWR(0xc7, 0x02, struct vita_vnz_jpeg_decode)
 #define VITA_VNZ_IOC_JPEG_ENCODE _IOWR(0xc7, 0x03, struct vita_vnz_jpeg_encode)
 
+/* Venezia hardware H.264 encoder (0x060-0x062 engine + 0x010-0x014 avcenc) */
+#define VITA_VNZ_AVC_PROFILE_BASELINE	66
+#define VITA_VNZ_AVC_PROFILE_MAIN	77
+
+#define VITA_VNZ_AVC_FMT_NV12		0	/* linear NV12 (Y + interleaved CbCr) */
+#define VITA_VNZ_AVC_FMT_YUV420P	1	/* linear I420 (Y + U + V) */
+#define VITA_VNZ_AVC_FMT_RGBA		2	/* linear RGBA8888 (converted by IFTU2) */
+#define VITA_VNZ_AVC_FMT_RAW_VNZ	3	/* raw Venezia 0x80020000 layout (no IFTU2) */
+
+#define VITA_VNZ_AVC_FLAG_FORCE_IDR	(1u << 0)
+#define VITA_VNZ_AVC_FLAG_FORCE_I	(1u << 1)
+#define VITA_VNZ_AVC_FLAG_FLUSH		(1u << 2)
+
+#define VITA_VNZ_AVC_OUT_HAS_AU		(1u << 0)
+#define VITA_VNZ_AVC_OUT_KEYFRAME	(1u << 1)
+
+struct vita_vnz_avcenc_open {
+	__u16 width;		/* in: 64..1920, even */
+	__u16 height;		/* in: 64..1088, even */
+	__u8  profile_idc;	/* in: 66 (Baseline) or 77 (Main); 0 = Baseline */
+	__u8  level_idc;	/* in: 10..42; 0 = auto */
+	__u8  entropy_mode;	/* in: 0 = CAVLC, 1 = CABAC (Main only) */
+	__u8  pixel_format;	/* in: VITA_VNZ_AVC_FMT_* */
+	__u32 num_units_in_tick;/* in: 0 = default 4000 (30 fps @ 240000) */
+	__u32 time_scale;	/* in: 0 = default 240000 */
+	__u32 target_bitrate;	/* in: bps (0 = fixed-QP mode using i_qp/p_qp) */
+	__u32 max_bitrate;	/* in: bps (0 = 1.2 * target_bitrate) */
+	__u32 idr_interval;	/* in: GOP frames 1..300 (0 = 30) */
+	__u8  i_qp;		/* in: fixed-QP I-frame QP (default 26) */
+	__u8  p_qp;		/* in: fixed-QP P-frame QP (default 28) */
+	__u16 pad;
+	__u64 csd_buf;		/* in: optional buffer for Annex-B SPS+PPS */
+	__u32 csd_size;		/* in: capacity; out: Annex-B SPS+PPS bytes */
+	__u32 es_max_size;	/* out: max single-AU ES bitstream bytes */
+};
+
+struct vita_vnz_avcenc_frame {
+	__u64 in_buf;		/* in: input frame bytes (ignored when FLUSH) */
+	__u32 in_size;		/* in: input frame byte length */
+	__u32 flags;		/* in: VITA_VNZ_AVC_FLAG_* */
+	__u32 target_bitrate;	/* in: optional dynamic bitrate update (0 = keep) */
+	__u32 out_flags;	/* out: VITA_VNZ_AVC_OUT_* */
+	__u64 out_buf;		/* in: destination Annex-B ES buffer */
+	__u32 out_size;		/* in: capacity; out: encoded Annex-B bytes */
+	__u32 num_nals;		/* out: number of NAL units in AU */
+};
+
+#define VITA_VNZ_IOC_AVCENC_OPEN	_IOWR(0xc7, 0x04, struct vita_vnz_avcenc_open)
+#define VITA_VNZ_IOC_AVCENC_ENCODE	_IOWR(0xc7, 0x05, struct vita_vnz_avcenc_frame)
+
 #endif

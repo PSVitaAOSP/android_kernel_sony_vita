@@ -21,6 +21,7 @@
 #include <linux/of_platform.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/spi/spi.h>
 #include <linux/spinlock.h>
 
@@ -58,6 +59,7 @@ struct vita_usb_phy_ctrl {
 	struct vita_syscon *syscon;
 	struct gpio_desc *bus2_en;
 	spinlock_t lock;
+	u32 powered_mask;
 	struct vita_usb_phy_port ports[VITA_USB_BUSES];
 };
 
@@ -89,11 +91,8 @@ static void vita_usb_vbus(struct vita_usb_phy_ctrl *c, unsigned int bus, bool on
 	}
 }
 
-static int vita_usb_phy_power_on(struct phy *phy)
+static int vita_usb_phy_hw_on(struct vita_usb_phy_ctrl *c, unsigned int b)
 {
-	struct vita_usb_phy_port *p = phy_get_drvdata(phy);
-	struct vita_usb_phy_ctrl *c = p->ctrl;
-	unsigned int b = p->bus;
 	unsigned long flags;
 	u32 v;
 	int ret;
@@ -132,11 +131,8 @@ static int vita_usb_phy_power_on(struct phy *phy)
 	return 0;
 }
 
-static int vita_usb_phy_power_off(struct phy *phy)
+static void vita_usb_phy_hw_off(struct vita_usb_phy_ctrl *c, unsigned int b)
 {
-	struct vita_usb_phy_port *p = phy_get_drvdata(phy);
-	struct vita_usb_phy_ctrl *c = p->ctrl;
-	unsigned int b = p->bus;
 	unsigned long flags;
 
 	if (b == 2 && c->bus2_en)
@@ -146,6 +142,26 @@ static int vita_usb_phy_power_off(struct phy *phy)
 	writel(readl(c->rst + PERV_USB_CTL(b)) | USB_MASK_HOST, c->rst + PERV_USB_CTL(b));
 	writel(readl(c->gate + PERV_USB_CTL(b)) & ~USB_MASK_HOST, c->gate + PERV_USB_CTL(b));
 	spin_unlock_irqrestore(&c->lock, flags);
+}
+
+static int vita_usb_phy_power_on(struct phy *phy)
+{
+	struct vita_usb_phy_port *p = phy_get_drvdata(phy);
+	struct vita_usb_phy_ctrl *c = p->ctrl;
+	int ret = vita_usb_phy_hw_on(c, p->bus);
+
+	if (!ret)
+		c->powered_mask |= BIT(p->bus);
+	return ret;
+}
+
+static int vita_usb_phy_power_off(struct phy *phy)
+{
+	struct vita_usb_phy_port *p = phy_get_drvdata(phy);
+	struct vita_usb_phy_ctrl *c = p->ctrl;
+
+	c->powered_mask &= ~BIT(p->bus);
+	vita_usb_phy_hw_off(c, p->bus);
 	return 0;
 }
 
@@ -222,6 +238,37 @@ static int vita_usb_phy_probe(struct platform_device *pdev)
 	return PTR_ERR_OR_ZERO(prov);
 }
 
+static int vita_usb_phy_suspend(struct device *dev)
+{
+	struct vita_usb_phy_ctrl *c = dev_get_drvdata(dev);
+	unsigned int b;
+
+	for (b = 0; b < VITA_USB_BUSES; b++) {
+		if (c->powered_mask & BIT(b))
+			vita_usb_phy_hw_off(c, b);
+	}
+	return 0;
+}
+
+static int vita_usb_phy_resume(struct device *dev)
+{
+	struct vita_usb_phy_ctrl *c = dev_get_drvdata(dev);
+	unsigned int b;
+	int ret = 0;
+
+	for (b = 0; b < VITA_USB_BUSES; b++) {
+		if (c->powered_mask & BIT(b)) {
+			int err = vita_usb_phy_hw_on(c, b);
+			if (err && !ret)
+				ret = err;
+		}
+	}
+	return ret;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(vita_usb_phy_pm_ops,
+				vita_usb_phy_suspend, vita_usb_phy_resume);
+
 static const struct of_device_id vita_usb_phy_of_match[] = {
 	{ .compatible = "sony,vita-usb-phy" },
 	{ }
@@ -232,6 +279,7 @@ static struct platform_driver vita_usb_phy_driver = {
 	.driver = {
 		.name = "vita-usb-phy",
 		.of_match_table = vita_usb_phy_of_match,
+		.pm = pm_sleep_ptr(&vita_usb_phy_pm_ops),
 	},
 	.probe = vita_usb_phy_probe,
 };

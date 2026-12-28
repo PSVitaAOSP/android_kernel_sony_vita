@@ -964,16 +964,23 @@ static void vita_dmac5_remove(struct platform_device *pdev)
 	vita_dmac5_dev = NULL;
 }
 
+static int vita_dmac5_suspend(struct device *dev)
+{
+	struct vita_dmac5 *d = dev_get_drvdata(dev);
+
+	return crypto_engine_stop(d->engine);
+}
+
 static int vita_dmac5_resume(struct device *dev)
 {
 	struct vita_dmac5 *d = dev_get_drvdata(dev);
 
 	dmac5_set_clock(d);
 	writel(3, d->regs + DMAC5_INTR_STATUS);
-	return 0;
+	return crypto_engine_start(d->engine);
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(vita_dmac5_pm_ops, NULL, vita_dmac5_resume);
+static DEFINE_SIMPLE_DEV_PM_OPS(vita_dmac5_pm_ops, vita_dmac5_suspend, vita_dmac5_resume);
 
 static const struct of_device_id vita_dmac5_of_match[] = {
 	{ .compatible = "sony,vita-dmac5" },

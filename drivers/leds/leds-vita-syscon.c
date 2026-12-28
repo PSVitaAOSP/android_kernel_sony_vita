@@ -68,6 +68,7 @@ static int vita_syscon_leds_probe(struct platform_device *pdev)
 
 	l->charge.name = "vita-charge";
 	l->charge.max_brightness = 2;
+	l->charge.flags = LED_CORE_SUSPENDRESUME;
 	l->charge.brightness_set_blocking = vita_charge_led_set;
 	ret = devm_led_classdev_register(dev, &l->charge);
 	if (ret)
@@ -76,6 +77,7 @@ static int vita_syscon_leds_probe(struct platform_device *pdev)
 	if (!l->is_dolce_or_2000) {
 		l->ps_pwm.name = "vita-ps-pwm";
 		l->ps_pwm.max_brightness = 2;
+		l->ps_pwm.flags = LED_CORE_SUSPENDRESUME;
 		l->ps_pwm.brightness_set_blocking = vita_ps_pwm_led_set;
 		ret = devm_led_classdev_register(dev, &l->ps_pwm);
 		if (ret)

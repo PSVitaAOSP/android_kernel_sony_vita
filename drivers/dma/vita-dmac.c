@@ -16,6 +16,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/slab.h>
 
 #include "dmaengine.h"
@@ -422,6 +423,36 @@ static void vita_dmac_remove(struct platform_device *pdev)
 	device_remove_file(&pdev->dev, &dev_attr_selftest);
 }
 
+static int vita_dmac_suspend(struct device *dev)
+{
+	struct vita_dmac *dmac = dev_get_drvdata(dev);
+	int i;
+
+	for (i = 0; i < VITA_DMAC_CHANS; i++) {
+		struct vita_dmac_chan *ch = &dmac->chans[i];
+		u32 stat;
+
+		readl_poll_timeout(ch->regs + DMAC_STAT, stat,
+				   !(stat & DMAC_STAT_BUSY), 10, 50000);
+		synchronize_irq(ch->irq);
+		vchan_synchronize(&ch->vc);
+	}
+	return 0;
+}
+
+static int vita_dmac_resume(struct device *dev)
+{
+	struct vita_dmac *dmac = dev_get_drvdata(dev);
+	int i;
+
+	for (i = 0; i < VITA_DMAC_CHANS; i++)
+		writel(3, dmac->chans[i].regs + DMAC_INTR_STATUS);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(vita_dmac_pm_ops,
+				vita_dmac_suspend, vita_dmac_resume);
+
 static const struct of_device_id vita_dmac_of_match[] = {
 	{ .compatible = "sony,vita-dmac" },
 	{ }
@@ -432,6 +463,7 @@ static struct platform_driver vita_dmac_driver = {
 	.driver = {
 		.name = "vita-dmac",
 		.of_match_table = vita_dmac_of_match,
+		.pm = pm_sleep_ptr(&vita_dmac_pm_ops),
 	},
 	.probe = vita_dmac_probe,
 	.remove = vita_dmac_remove,

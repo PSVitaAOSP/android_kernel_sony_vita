@@ -134,6 +134,29 @@ struct psp2sgx_device {
 	u32 mk_end3;			/* 3D-stream entries published */
 	struct list_head mk_jobs;	/* published, not signalled: fence_lock */
 	u32 mk_late_kicks;		/* runs kicked for a job a run found after BUSY 0 */
+	u32 mk_split;			/* jobs published on dual-stream path */
+	u32 mk_split_busy;		/* split jobs published while prior 3D in flight */
+	u32 mk_ta_wakes;		/* TA wakeup kicks issued while BUSY == 1 */
+	u32 mk_ser_vm;			/* serial fallback: VM switch */
+	u32 mk_ser_tlb;			/* serial fallback: same VM, TLB gen changed */
+	u32 mk_ser_xfer;		/* serial fallback: PTLA transfer */
+	u32 mk_ser_other;		/* serial fallback: PB unload / no split / overlap=0 */
+#define PSP2SGX_TRACE_SIZE		64u
+	struct psp2sgx_trace_entry {
+		u32 seqno;
+		u32 mk_count;
+		u32 vm_tag;
+		u32 tlb_gen;
+		u16 nr_bos;
+		u16 nr_steps;
+		u8 flags;
+		u8 in_flight;
+		char comm[TASK_COMM_LEN];
+		ktime_t sub_kt;
+		ktime_t pub_kt;
+		ktime_t done_kt;
+	} trace[PSP2SGX_TRACE_SIZE];
+	u32 trace_head;
 	DECLARE_HASHTABLE(mk_shapes, 8);
 	u32 mk_nshapes, mk_generation, mk_code_used, mk_compiles, mk_flips;
 	u64 *mk_scratch;		/* a list's code before it is copied in */

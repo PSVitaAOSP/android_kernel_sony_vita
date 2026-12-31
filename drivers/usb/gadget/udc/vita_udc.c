@@ -1828,11 +1828,20 @@ static int vita_udc_resume(struct device *dev)
 	struct vita_udc *udc = dev_get_drvdata(dev);
 	bool expect_vbus;
 	u32 val;
-	int ret;
+	int attempt, ret;
 
-	ret = vita_udc_select_device_mode(udc);
-	if (ret)
+	for (attempt = 0; attempt < 3; attempt++) {
+		ret = vita_udc_select_device_mode(udc);
+		if (!ret)
+			break;
+		vita_udc_quiesce(udc);
+		if (attempt < 2)
+			msleep(20);
+	}
+	if (ret) {
+		dev_err(dev, "resume: failed to enable USB PHY (%d)\n", ret);
 		return ret;
+	}
 	/*
 	 * select_device_mode() resets the PHY, so the VBUS comparator can take
 	 * a few ms after PHY_READY to settle. Wait for it when VBUS is expected,
@@ -1849,8 +1858,12 @@ static int vita_udc_resume(struct device *dev)
 	dev_dbg(dev, "resume: VBUS %s (perv2=%#x, pullup=%d)\n",
 		udc->vbus ? "on" : "off",
 		readl(udc->perv2 + PERV2_VBUS), udc->pullup);
-	if (udc->pullup && udc->vbus)
-		return vita_udc_start_controller(udc);
+	if (udc->pullup && udc->vbus) {
+		ret = vita_udc_start_controller(udc);
+		if (ret)
+			vita_udc_quiesce(udc);
+		return ret;
+	}
 	vita_udc_quiesce(udc);
 	return 0;
 }

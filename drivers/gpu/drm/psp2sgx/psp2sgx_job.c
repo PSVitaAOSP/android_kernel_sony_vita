@@ -1071,7 +1071,7 @@ static void mk_partial(struct mk_build *m, struct psp2sgx_job *job, u32 from, u3
 	mk_add(m, SGX_MK_OP_WRITE_STALLED, SGX_EVENT_HOST_CLEAR, 0, SGX_EVENT_OTPM_INV);
 	mk_add(m, SGX_MK_OP_WRITE_STALLED, SGX_MTE_OTPM_OP, 0, SGX_MTE_OTPM_CSM_INV);
 	mk_add(m, SGX_MK_OP_POLL_STALLED, SGX_EVENT_STATUS, SGX_EVENT_OTPM_INV, SGX_EVENT_OTPM_INV);
-	mk_write(m, SGX_EVENT_HOST_CLEAR, SGX_EVENT_OTPM_INV);
+	mk_clear_event(m, SGX_EVENT_OTPM_INV);
 	mk_add(m, SGX_MK_OP_WRITE_STALLED, SGX_DPM_ABORT_STATUS_MTILE, 0, 0x10);
 	mk_add(m, SGX_MK_OP_WRITE_STALLED, SGX_DPM_OUTOFMEM, 0, SGX_DPM_OUTOFMEM_ABORT);
 	mk_add(m, SGX_MK_OP_POLL_STALLED, SGX_MTE_260, 1, 1);
@@ -1081,8 +1081,8 @@ static void mk_partial(struct mk_build *m, struct psp2sgx_job *job, u32 from, u3
 	/* its end: TA_TERMINATE, the TA signature still (A 0x1217, 0x13c8-0x13e5) */
 	mk_add(m, SGX_MK_OP_WAIT_EVENT, 0, SGX_EVENT_TA_TERMINATE, 0);
 	mk_add(m, SGX_MK_OP_SETTLE, 0, 0, 2500);
-	mk_add(m, SGX_MK_OP_WRITE_STALLED, SGX_EVENT_STATUS, 0, SGX_EVENT_TA_TERMINATE);
-	mk_write(m, SGX_EVENT_HOST_CLEAR, SGX_EVENT_TA_TERMINATE);
+	mk_add(m, SGX_MK_OP_WRITE_STALLED, SGX_EVENT_HOST_CLEAR, 0, SGX_EVENT_TA_TERMINATE);
+	mk_clear_event(m, SGX_EVENT_TA_TERMINATE);
 	mk_add(m, SGX_MK_OP_DELAY, 0, 0, 250);
 
 	/* the render after the TA, but no TPC flush: it never ends while the TA is stalled */

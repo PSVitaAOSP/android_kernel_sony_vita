@@ -404,11 +404,16 @@ static int touch_read_port(struct vita_syscon_ts *ts, int port,
 	memset(buffer, 0, sizeof(buffer));
 
 	ret = syscon->command_read(syscon, 0x300 + port, buffer, sizeof(buffer));
-	if (ret < 0)
+	if (ret < 0) {
+		dev_warn_ratelimited(ts->dev, "port %d read failed: %d\n", port, ret);
 		return ret;
+	}
 
-	if (buffer[SYSCON_RX_RESULT] & 0x20)	/* command error */
+	if (buffer[SYSCON_RX_RESULT] & 0x20) {	/* command error */
+		dev_warn_ratelimited(ts->dev, "port %d read error: res=%#02x\n",
+				     port, buffer[SYSCON_RX_RESULT]);
 		return 0;
+	}
 
 	data_len = (int)buffer[SYSCON_RX_LENGTH] - 2;
 	data_len = clamp(data_len, 0, TOUCH_REPORT_DATA_SIZE);
@@ -539,6 +544,33 @@ static int vita_syscon_ts_start(struct vita_syscon_ts *ts)
 					0xFF : 0);
 }
 
+static int vita_syscon_ts_reset_and_start(struct vita_syscon_ts *ts)
+{
+	int attempt, ret;
+
+	for (attempt = 0; attempt < 3; attempt++) {
+		ret = syscon_ctrl_device_reset(ts->syscon, 0xC, 1);
+		if (ret == 0) {
+			msleep(100);
+			if (ts->syscon->baryon_version > 0x90002) {
+				ret = syscon_touch_set_sampling_cycle(ts->syscon, 0, 0);
+				if (ret < 0)
+					goto retry;
+			}
+			ret = vita_syscon_ts_start(ts);
+			if (ret == 0)
+				return 0;
+		}
+retry:
+		if (ret != -EBUSY && ret != -ETIMEDOUT)
+			break;
+		dev_warn(ts->dev, "panel init attempt %d failed: %d\n",
+			 attempt + 1, ret);
+		msleep(50);
+	}
+	return ret;
+}
+
 /*
  * Both input devices share the panels' Syscon device (reset line 0xC): it is
  * released when the first of them is opened and held in reset after the last
@@ -551,11 +583,11 @@ static int vita_syscon_ts_open(struct input_dev *input)
 
 	mutex_lock(&ts->lock);
 	if (ts->users++ == 0) {
-		syscon_ctrl_device_reset(ts->syscon, 0xC, 1);
-		msleep(100);
-		ret = vita_syscon_ts_start(ts);
-		if (ret < 0)
+		ret = vita_syscon_ts_reset_and_start(ts);
+		if (ret < 0) {
+			dev_err(ts->dev, "failed to start panels: %d\n", ret);
 			ts->users--;
+		}
 	}
 	mutex_unlock(&ts->lock);
 
@@ -565,11 +597,15 @@ static int vita_syscon_ts_open(struct input_dev *input)
 static void vita_syscon_ts_close(struct input_dev *input)
 {
 	struct vita_syscon_ts *ts = input_get_drvdata(input);
+	int ret;
 
 	mutex_lock(&ts->lock);
 	if (--ts->users == 0) {
-		syscon_ctrl_device_reset(ts->syscon, 0xC, 0);
-		usleep_range(1000, 2000);
+		ret = syscon_ctrl_device_reset(ts->syscon, 0xC, 0);
+		if (ret < 0)
+			dev_warn(ts->dev, "failed to assert panel reset on close: %d\n", ret);
+		else
+			usleep_range(1000, 2000);
 	}
 	mutex_unlock(&ts->lock);
 }
@@ -583,11 +619,15 @@ static void vita_syscon_ts_close(struct input_dev *input)
 static int vita_syscon_ts_suspend(struct device *dev)
 {
 	struct vita_syscon_ts *ts = dev_get_drvdata(dev);
+	int ret;
 
 	mutex_lock(&ts->lock);
 	if (ts->users) {
-		syscon_ctrl_device_reset(ts->syscon, 0xC, 0);
-		usleep_range(1000, 2000);
+		ret = syscon_ctrl_device_reset(ts->syscon, 0xC, 0);
+		if (ret < 0)
+			dev_warn(ts->dev, "failed to assert panel reset on suspend: %d\n", ret);
+		else
+			usleep_range(1000, 2000);
 	}
 	mutex_unlock(&ts->lock);
 	return 0;
@@ -600,9 +640,9 @@ static int vita_syscon_ts_resume(struct device *dev)
 
 	mutex_lock(&ts->lock);
 	if (ts->users) {
-		syscon_ctrl_device_reset(ts->syscon, 0xC, 1);
-		msleep(100);
-		ret = vita_syscon_ts_start(ts);
+		ret = vita_syscon_ts_reset_and_start(ts);
+		if (ret < 0)
+			dev_err(ts->dev, "failed to resume panels: %d\n", ret);
 	}
 	mutex_unlock(&ts->lock);
 	return ret;
@@ -709,7 +749,6 @@ static int vita_syscon_ts_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	device_enable_async_suspend(&pdev->dev);
 	return 0;
 }
 
